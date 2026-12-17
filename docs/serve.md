@@ -352,11 +352,11 @@ Stateless OpenAI Responses endpoint compatible with Codex CLI and OpenAI Respons
 
 Single-pass calibrated decision endpoint for non-autoregressive `ModelKind::Decision` checkpoints (such as `Cloudflare/clef-flash` and Genie-converted MLX dynamic variants), compatible with both TypeSafe Jev and Cloudflare Clef payloads:
 
-- **Tolerant forward-compatible parsing**: Accepts `model` (optional when a single decision model is attached), `state` (arbitrary JSON value), `questions` (keyed JSON object, or list with explicit `id`/`name`), and optional JSON inline images (`assets` map with `data_base64` / `mime_type` referenced by placeholder key in `state`, or Clef positional `images` array). Unrecognized metadata/extension fields are ignored so future protocol additions do not break clients.
+- **Tolerant forward-compatible parsing**: Accepts `model` (optional when a single decision model is attached), `state` (arbitrary JSON value), `questions` (keyed JSON object), and optional JSON inline/URL images (`assets` map with `data_base64` / `mime_type` referenced by placeholder key in `state`, or Clef positional `images` array). Unrecognized metadata/extension fields are ignored so future protocol additions do not break clients.
 - **Supported primitives**:
-  - `noul` (binary calibrated probability `{"noul": <f64>}`)
-  - `choice` (`options` as string list or `{id: description}` map, returning `{"choice": "<id>", "confidence": <f64>, "probabilities": {<id>: <f64>, ...}}`)
-  - `score` (`levels` as string list or `{level: description}` map, returning `{"score": <expected_f64>, "confidence": <f64>, "probabilities": {"0": <f64>, ...}}`)
+  - `noul` (optional `instructions`, optional `criteria` object with `true`/`false` descriptions, returning `{"type": "noul", "noul": <f64>}`)
+  - `choice` (optional `instructions`, required `criteria` `{id: description}` object with 1–255 options, returning `{"type": "choice", "choice": "<id>", "confidence": <f64>, "probabilities": {<id>: <f64>, ...}}`)
+  - `score` (optional `instructions`, required `criteria` array of 2–10 rubric levels, returning `{"type": "score", "score": <expected_f64>, "confidence": <f64>, "legend": {...}, "probabilities": {"0": <f64>, ...}}`)
 - **Explicit rejections & error envelopes**: Uses Jev-compatible `{"detail": ...}` error payloads (`400` for unsupported `box` questions or `videos`, `400` for model kind mismatch without waking sleeping models, `413` over `32 MiB`, `415` for `multipart/form-data`, `404` for unknown model).
 - **3-track prefix caching & LPM bursts**: Prefix chunks strictly below `schema_offset` reuse cached `(KV, GDN, BF16 memory)` pages across questions sharing the same `state` or document prefix, and concurrent bursts order by Longest Prefix Match.
 
@@ -369,11 +369,11 @@ curl -s http://127.0.0.1:8000/v1/systemone \
     "model": "clef-flash",
     "state": {"invoice_total": 12450, "po_total": 12000, "vendor_verified": true},
     "questions": {
-      "needs_review": {"type": "noul", "question": "Does this invoice require manual review?"},
+      "needs_review": {"type": "noul", "instructions": "Does this invoice require manual review?"},
       "severity": {
         "type": "choice",
-        "question": "Classify the discrepancy severity.",
-        "options": {"none": "Matches PO", "minor": "Under 5%", "major": "Over 5%"}
+        "instructions": "Classify the discrepancy severity.",
+        "criteria": {"none": "Matches PO", "minor": "Under 5%", "major": "Over 5%"}
       }
     }
   }'
