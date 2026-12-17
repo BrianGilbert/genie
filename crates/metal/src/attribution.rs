@@ -143,6 +143,7 @@ impl KernelFamily {
             | "q4_matmul_sg_tensor_sk4_r32"
             | "q4_matmul_sg_tensor_sk8_r32"
             | "q4_matmul_sg_tensor_m16_sk8_part"
+            | "q4_matmul_sg_tensor_r32_sk8_part"
             | "q4_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16"
             | "hc_up_gated_mix_q4_g64_m16"
             | "q5_matmul_tensor"
@@ -155,6 +156,7 @@ impl KernelFamily {
             | "q5_matmul_sg_tensor_sk4_r32"
             | "q5_matmul_sg_tensor_sk8_r32"
             | "q5_matmul_sg_tensor_m16_sk8_part"
+            | "q5_matmul_sg_tensor_r32_sk8_part"
             | "q5_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16"
             | "hc_up_gated_mix_q5_g64_m16"
             | "q6_matmul_tensor"
@@ -169,6 +171,7 @@ impl KernelFamily {
             | "q6_matmul_sg_tensor_sk4_r8"
             | "q6_matmul_sg_tensor_sk8_r8"
             | "q6_matmul_sg_tensor_m16_sk8_part"
+            | "q6_matmul_sg_tensor_r32_sk8_part"
             | "q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16"
             | "hc_up_gated_mix_q6_g64_m16"
             | "q6_matmul_tensor_split5"
@@ -192,17 +195,27 @@ impl KernelFamily {
             | "q8_matmul_sg_tensor_sk4_r32"
             | "q8_matmul_sg_tensor_sk8_r32"
             | "q8_matmul_sg_tensor_m16_sk8_part"
+            | "q8_matmul_sg_tensor_r32_sk8_part"
             | "q8_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16"
             | "hc_up_gated_mix_q8_g64_m16"
+            | "hc_up_gated_mix_q8_g64_r32"
             | "loop_down_bf16_f16a_batched_row_f16out"
             | "loop_down_bf16_f16a_batched_f16out_tensor_sk4_m16"
             | "loop_down_bf16_f16a_batched_f16out_tensor_sk8_m16"
             | "bf16_f16a_matmul_tensor"
             | "bf16_f16a_matmul_tensor_m64"
             | "bf16_f16a_matmul_tensor_sk4_m16"
+            | "bf16_f16a_matmul_tensor_sk4_r8"
+            | "bf16_f16a_matmul_tensor_sk4_n32_m16"
+            | "bf16_f16a_matmul_tensor_sk4_n32_r32"
+            | "bf16_f16a_matmul_tensor_sk8_r8"
+            | "bf16_f16a_matmul_tensor_sk8_n32_m16"
+            | "bf16_f16a_matmul_tensor_sk8_n32_r32"
+            | "bf16_f16a_matmul_gate_up_swiglu_gated_tensor_sk8_m16_to_f16"
             | "bf16_f32a_matmul_tensor_s16"
             | "bf16_router_shared_gate_f16x_f32"
             | "bf16_router_shared_gate_f16x_r16_f32"
+            | "bf16_router_shared_gate_mma_f32"
             | "moe_gather_x_half_f32"
             | "moe_gather_x_half_f16"
             | "moe_gemm_w13_situ_q4_tensor_m128"
@@ -306,6 +319,8 @@ impl KernelFamily {
             | "q8_planar_matmul_tensor_f16a_bf16_sk8_m16"
             | "q8_planar_matmul_tensor_bf16a_sk8_m16"
             | "q8_planar_matmul_tensor_bf16a_bf16_sk8_m16"
+            | "hc_up_gated_mix_planar_q8_r8"
+            | "q8_planar_hc_down_silu_inject_tensor_r8_sk8"
             | "planar_sibling_matmul_tensor_f16a_sk4_r8"
             | "planar_sibling_matmul_tensor_f16a_sk8_r8"
             | "planar_sibling_matmul_tensor_f16a_sk4_m16"
@@ -315,6 +330,32 @@ impl KernelFamily {
             | "planar_sibling_matmul_tensor_f16a_bf16_sk8_m16"
             | "planar_sibling_matmul_tensor_bf16a_sk8_m16"
             | "planar_sibling_matmul_tensor_bf16a_bf16_sk8_m16"
+            | "bf16_repack_planar_g64"
+            | "bf16_planar_matmul_tensor_f16a_sk8_r8"
+            | "bf16_planar_matmul_tensor_f16a_sk8_m16"
+            | "bf16_planar_matmul_tensor_f16a_sk8_r32"
+            | "bf16_planar_matmul_tensor_f16a_sk4_r8"
+            | "bf16_planar_matmul_tensor_f16a_sk4_m16"
+            | "bf16_planar_matmul_tensor_f16a_sk4_r32"
+            | "bf16_planar_matmul_tensor_f16a_bf16_sk8_m16"
+            | "bf16_planar_matmul_tensor_bf16a_sk8_m16"
+            | "bf16_planar_matmul_tensor_bf16a_bf16_sk8_m16"
+            | "bf16_planar_matmul_tensor_bf16a_m128"
+            | "bf16_planar_matmul_tensor_bf16a_bf16_m128"
+            | "bf16_planar_matmul_tensor_bf16a_m64"
+            | "bf16_planar_matmul_tensor_bf16a_bf16_m64"
+            | "bf16_planar_matmul_tensor_f16a_m128"
+            | "bf16_planar_matmul_tensor_f16a_bf16_m128"
+            | "bf16_planar_matmul_tensor_f16a_m64"
+            | "bf16_planar_matmul_tensor_f16a_bf16_m64"
+            | "bf16_planar_sibling_matmul_tensor_f16a_sk4_r8"
+            | "bf16_planar_sibling_matmul_tensor_f16a_sk4_m16"
+            | "bf16_planar_sibling_matmul_tensor_f16a_sk4_r32"
+            | "bf16_planar_sibling_matmul_tensor_f16a_sk8_r8"
+            | "bf16_planar_gemv_r1_f32"
+            | "bf16_planar_sibling_gemv_r1_f32"
+            | "bf16_planar_gate_up_swiglu_gated_tensor_f16a_sk8_m16_to_f16"
+            | "bf16_planar_gate_up_swiglu_gated_tensor_f16a_sk8_r32_to_f16"
             | "q4_matmul_tensor_w4a8"
             | "q4_matmul_tensor_w4a8_bf16"
             | "q4_matmul_tensor_w4a8_m64"
@@ -557,6 +598,10 @@ impl KernelFamily {
             | "moe_gemv_w2_q4_qw_p4_bf16_r1"
             | "moe_gemv_w2_q4_qw_p4_bf16_r8"
             | "moe_gemv_w2_q4_qw_p4_shared_bf16_r1"
+            | "moe_gemv_split_gate_up_situ_q5_p4_r1"
+            | "moe_gemv_split_gate_up_situ_q5_p4_r8"
+            | "moe_gemv_w2_q5_qw_p4_bf16_r1"
+            | "moe_gemv_w2_q5_qw_p4_bf16_r8"
             | "moe_gemv_split_gate_up_situ_bf16"
             | "moe_gemv_split_gate_up_situ_f32"
             | "moe_gemv_w2_u8_bf16"
@@ -641,8 +686,12 @@ impl KernelFamily {
             | "moe_gemm_w2_u8_bf16_tensor_m16"
             | "moe_gemm_split_gate_up_situ_q4_tensor_sk4_m16"
             | "moe_gemm_split_gate_up_situ_q4_idx_tensor_sk4_m16"
+            | "moe_gemm_split_gate_up_situ_q4_idx_tensor_sk4_r8"
+            | "moe_gemm_split_q4_chained_tensor_sk4_r8"
             | "moe_gemm_w2_u8_q4_tensor_sk4_m16"
             | "moe_gemm_w2_u8_q4_tensor_bf16_sk4_m16"
+            | "moe_gemm_w2_q4_tensor_bf16_sk4_m16"
+            | "moe_gemm_w2_q4_tensor_bf16_sk4_r8"
             | "bf16_matmul_tensor"
             | "bf16_matmul_tensor_m32"
             | "bf16_matmul_tensor_bias_bf16"
@@ -711,6 +760,10 @@ impl KernelFamily {
             | "q4_matmul_split_reduce"
             | "bf16_tile_matmul_partial"
             | "bf16_tile_matmul_reduce"
+            | "bf16_matmul_row"
+            | "bf16_matmul_row_pair"
+            | "bf16_matmul_row_triple"
+            | "bf16_matmul_row_quad"
             | "bf16_matmul_mma"
             | "bf16_matmul_splitk_partial"
             | "bf16_matmul_splitk_reduce"
@@ -993,11 +1046,16 @@ impl KernelFamily {
             | "gdn_deferred_prep_tree_f32_batched8"
             | "gdn_step_deferred_batched8_f32"
             | "gdn_step_tree_wy_deferred_batched8"
+            | "gdn_decode_deferred_f32_batched8_sg8"
+            | "gdn_decode_deferred_f32_batched8_sg16"
+            | "gdn_decode_tree_wy_deferred_f32_batched8_sg8"
+            | "gdn_decode_tree_wy_deferred_f32_batched8_sg16"
             | "gdn_norm_sigmoid_f32"
             | "gdn_norm_sigmoid_to_f16"
             | "gdn_norm_sigmoid_to_bf16"
             | "ngram_hash_splitmix64_u32"
             | "row_cache_gather_q4g64_f32"
+            | "row_cache_gather_affine_g64_f32"
             | "tree_verify_prep_gpu"
             | "conv1d_state_update"
             | "conv1d_silu_deferred"
@@ -1047,6 +1105,9 @@ impl KernelFamily {
             | "hc_split_silu_inject_to_bf16"
             | "hc_gated_mix_to_f16_g64"
             | "hc_gated_mix_bf16"
+            | "dflash_draft_ahead_prepare"
+            | "dflash_capture_gather_indirect"
+            | "dflash_draft_context_kv_ring_ahead"
             | "host_step_awake_spin" => Self::Other,
             _ => Self::Other,
         }
@@ -2162,6 +2223,7 @@ mod tests {
                 format!("q{bits}_matmul_sg_tensor_sk4_r32"),
                 format!("q{bits}_matmul_sg_tensor_sk8_r32"),
                 format!("q{bits}_matmul_sg_tensor_m16_sk8_part"),
+                format!("q{bits}_matmul_sg_tensor_r32_sk8_part"),
                 format!("q{bits}_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16"),
                 format!("hc_up_gated_mix_q{bits}_g64_m16"),
             ] {
@@ -2177,6 +2239,107 @@ mod tests {
                     "{pattern} must classify as KernelFamily::Matmul"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn t6_q5_p4_bf16_row_tensor_and_affine_row_cache_kernels_classify_accurately() {
+        for kernel in [
+            "moe_gemv_split_gate_up_situ_q5_p4_r1",
+            "moe_gemv_split_gate_up_situ_q5_p4_r8",
+            "moe_gemv_w2_q5_qw_p4_bf16_r1",
+            "moe_gemv_w2_q5_qw_p4_bf16_r8",
+            "bf16_matmul_row",
+            "bf16_matmul_row_pair",
+            "bf16_matmul_row_triple",
+            "bf16_matmul_row_quad",
+            "bf16_f16a_matmul_tensor_sk4_r8",
+            "bf16_f16a_matmul_tensor_sk4_n32_m16",
+            "bf16_f16a_matmul_tensor_sk4_n32_r32",
+            "bf16_f16a_matmul_tensor_sk8_r8",
+            "bf16_f16a_matmul_tensor_sk8_n32_m16",
+            "bf16_f16a_matmul_tensor_sk8_n32_r32",
+            "hc_up_gated_mix_q8_g64_r32",
+            "bf16_f16a_matmul_gate_up_swiglu_gated_tensor_sk8_m16_to_f16",
+        ] {
+            let family = KernelFamily::classify(kernel);
+            assert_ne!(family, KernelFamily::Other, "{kernel} must not be Other");
+            assert_eq!(
+                family,
+                KernelFamily::Matmul,
+                "{kernel} must classify as KernelFamily::Matmul"
+            );
+        }
+        assert_eq!(
+            KernelFamily::classify("row_cache_gather_affine_g64_f32"),
+            KernelFamily::classify("row_cache_gather_q4g64_f32")
+        );
+        assert_eq!(
+            KernelFamily::classify("row_cache_gather_affine_g64_f32"),
+            KernelFamily::GatedDelta
+        );
+    }
+
+    #[test]
+    fn wave4_bf16_planar_r32_splitk_gdn_and_draft_ahead_kernels_classify_accurately() {
+        for kernel in [
+            "bf16_repack_planar_g64",
+            "bf16_planar_matmul_tensor_f16a_sk8_r8",
+            "bf16_planar_matmul_tensor_f16a_sk8_m16",
+            "bf16_planar_matmul_tensor_f16a_sk8_r32",
+            "bf16_planar_matmul_tensor_f16a_sk4_r8",
+            "bf16_planar_matmul_tensor_f16a_sk4_m16",
+            "bf16_planar_matmul_tensor_f16a_sk4_r32",
+            "bf16_planar_matmul_tensor_f16a_bf16_sk8_m16",
+            "bf16_planar_matmul_tensor_bf16a_sk8_m16",
+            "bf16_planar_matmul_tensor_bf16a_bf16_sk8_m16",
+            "bf16_planar_matmul_tensor_bf16a_m128",
+            "bf16_planar_matmul_tensor_bf16a_bf16_m128",
+            "bf16_planar_matmul_tensor_bf16a_m64",
+            "bf16_planar_matmul_tensor_bf16a_bf16_m64",
+            "bf16_planar_matmul_tensor_f16a_m128",
+            "bf16_planar_matmul_tensor_f16a_bf16_m128",
+            "bf16_planar_matmul_tensor_f16a_m64",
+            "bf16_planar_matmul_tensor_f16a_bf16_m64",
+            "bf16_planar_sibling_matmul_tensor_f16a_sk4_r8",
+            "bf16_planar_sibling_matmul_tensor_f16a_sk4_m16",
+            "bf16_planar_sibling_matmul_tensor_f16a_sk4_r32",
+            "bf16_planar_sibling_matmul_tensor_f16a_sk8_r8",
+            "bf16_planar_gemv_r1_f32",
+            "bf16_planar_sibling_gemv_r1_f32",
+            "bf16_planar_gate_up_swiglu_gated_tensor_f16a_sk8_m16_to_f16",
+            "bf16_planar_gate_up_swiglu_gated_tensor_f16a_sk8_r32_to_f16",
+            "moe_gemm_split_gate_up_situ_q4_idx_tensor_sk4_r8",
+            "moe_gemm_split_q4_chained_tensor_sk4_r8",
+            "moe_gemm_w2_q4_tensor_bf16_sk4_r8",
+        ] {
+            assert_eq!(
+                KernelFamily::classify(kernel),
+                KernelFamily::Matmul,
+                "{kernel} must classify as KernelFamily::Matmul"
+            );
+        }
+        for kernel in [
+            "gdn_decode_deferred_f32_batched8_sg8",
+            "gdn_decode_deferred_f32_batched8_sg16",
+            "gdn_decode_tree_wy_deferred_f32_batched8_sg8",
+            "gdn_decode_tree_wy_deferred_f32_batched8_sg16",
+        ] {
+            assert_eq!(
+                KernelFamily::classify(kernel),
+                KernelFamily::GatedDelta,
+                "{kernel} must classify as KernelFamily::GatedDelta"
+            );
+        }
+        for kernel in [
+            "dflash_draft_ahead_prepare",
+            "dflash_draft_context_kv_ring_ahead",
+        ] {
+            assert_eq!(
+                KernelFamily::classify(kernel),
+                KernelFamily::Other,
+                "{kernel} must classify as KernelFamily::Other"
+            );
         }
     }
 }

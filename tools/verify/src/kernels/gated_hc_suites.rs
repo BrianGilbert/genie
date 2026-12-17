@@ -19,25 +19,32 @@ use metal::nn::gated_hc::{
     encode_block_sparse_gqa_tree_buf_tensor_r8_batched8, encode_block_sparse_gqa_tree_direct,
     encode_capture_compact_tree_rows_batched8, encode_dilated_conv1d_silu_add,
     encode_gated_broadcast_mul, encode_gdn_compact_tree_pending_batched30,
-    encode_gdn_deferred_prep_bf16_batched8, encode_gdn_deferred_prep_tree_f32_batched8,
-    encode_gdn_step_deferred_batched8, encode_gdn_step_tree_wy_deferred_batched8,
-    encode_grouped_rmsnorm, encode_hc_down_inject_q8_g64_r1, encode_hc_gated_mix,
-    encode_hc_inject_gate, encode_hc_inject_scale_add, encode_hc_silu_scale,
-    encode_hc_up_gated_mix_q8_g64_r1, encode_ngram_hash_splitmix64_u32, encode_qsa_compact_tree_kv,
+    encode_gdn_decode_deferred_f32_batched8_into,
+    encode_gdn_decode_tree_wy_deferred_f32_batched8_into, encode_gdn_deferred_prep_bf16_batched8,
+    encode_gdn_deferred_prep_f32_batched8, encode_gdn_deferred_prep_tree_f32_batched8,
+    encode_gdn_norm_sigmoid_to_f16_into, encode_gdn_step_deferred_batched8,
+    encode_gdn_step_tree_wy_deferred_batched8, encode_grouped_rmsnorm,
+    encode_hc_down_inject_q8_g64_r1, encode_hc_gated_mix, encode_hc_inject_gate,
+    encode_hc_inject_scale_add, encode_hc_silu_scale, encode_hc_up_gated_mix_q8_g64_r1,
+    encode_ngram_hash_splitmix64_u32, encode_qsa_compact_tree_kv,
     encode_qsa_compact_tree_kv_batched10, encode_qsa_multirow_prep_bf16_batched4_f32,
-    encode_row_cache_gather_q4g64_f32, encode_scalar_sigmoid_gate_add, encode_tree_verify_prep_gpu,
+    encode_row_cache_gather_affine_g64_f32, encode_row_cache_gather_q4g64_f32,
+    encode_scalar_sigmoid_gate_add, encode_tree_verify_prep_gpu, gdn_conv_state_slab_bytes,
     gdn_deferred_slab_bytes, plan_block_sparse_splits_r8, required_gated_hc_kernels,
     select_block_sparse_tree_r8_batched8_splits, BlockIndexerQPrepLane, BlockIndexerQPrepShape,
     BlockIndexerScoreBf16Lane, BlockIndexerScoreShape, BlockIndexerTopkLane, BlockIndexerTopkShape,
     BlockPoolMeanShape, BlockPoolRmsNormMropeShape, BlockSparseGqaDirectShape, BlockSparseGqaShape,
     BlockSparseTreeBufR8Batched8Config, BlockSparseTreeBufR8Lane, CaptureCompactTreeLane,
-    DilatedConvShape, GatedBroadcastMulShape, GdnCompactTreeSlabArg, GdnDeferredLaneArg,
+    DilatedConvShape, GatedBroadcastMulShape, GdnCompactTreeSlabArg, GdnDecodeDeferredLaneArg,
+    GdnDecodeDeferredTreeLaneArg, GdnDecodeWarpSchedule, GdnDeferredLaneArg,
     GdnDeferredTreeLaneArg, GroupedRmsNormShape, HcGatedMixShape, HcUpGatedMixQ8Shape,
     NgramHashLaneDesc, NgramHashShape, QsaCompactTreeKvLayerArg, QsaDecodePrepShape,
-    QsaMultirowLaneArg, RowCacheGatherQ4G64Shape, RowCacheScaleDtype, StridedUnaryScaleShape,
-    TreeVerifyPrepShape, BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_BF16_R8_KERNEL,
+    QsaMultirowLaneArg, RowCacheAffineBits, RowCacheAffineG64Format, RowCacheGatherAffineG64Shape,
+    RowCacheGatherQ4G64Shape, RowCacheScaleDtype, StridedUnaryScaleShape, TreeVerifyPrepShape,
+    BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_BF16_R8_KERNEL,
     BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_INT8_R8_KERNEL, BLOCK_SPARSE_MAX_SPLITS,
-    NGRAM_HASH_SPLITMIX64_U32_KERNEL, ROW_CACHE_GATHER_Q4G64_F32_KERNEL, ROW_CACHE_SENTINEL_SLOT,
+    NGRAM_HASH_SPLITMIX64_U32_KERNEL, ROW_CACHE_GATHER_AFFINE_G64_F32_KERNEL,
+    ROW_CACHE_GATHER_Q4G64_F32_KERNEL, ROW_CACHE_SENTINEL_SLOT,
 };
 use metal::nn::state_codec::{
     encode_state_codec_f32_to_bf16, encode_state_codec_quantize_i8_b32,
@@ -927,7 +934,7 @@ pub(super) fn verify_gated_hc_block_sparse(
             .buffer_from_bytes(&u16_bytes(&w_bf16))
             .map_err(|e| gpu_err("router_w", e))?;
 
-        for &rows in &[1usize, 5, 14, 16, 19] {
+        for &rows in &[1usize, 5, 14, 16, 19, 32] {
             let mut x_in = prng_f32(rows * in_features, 0xA408_0100 ^ rows as u64, 1.4);
             let mut ref_router = vec![0.0f32; rows * num_experts];
             let mut ref_shared = vec![0.0f32; rows];
@@ -1026,6 +1033,268 @@ pub(super) fn verify_gated_hc_block_sparse(
                 ));
             }
             cases += 1;
+        }
+
+        // 8b. `bf16_router_shared_gate_mma_f32` (`rows in 2..=16`, `in_features % 64 == 0`,
+        //     8-col/TG register-direct `simdgroup_float8x8` exact-FP32 router + shared gate +
+        //     optional `x_half`), covering `steps < 8` (`K = 64, 128, 256`) and non-multiple-of-8
+        //     `steps = 10` (`K = 640`) across both even and odd `total_out`.
+        for &(num_experts_mma, in_features_mma) in &[
+            (37usize, 64usize),
+            (37usize, 256usize),
+            (256usize, 128usize),
+            (256usize, 640usize),
+        ] {
+            let total_out_mma = num_experts_mma + 1;
+            let w_f32_mma = prng_f32(
+                total_out_mma * in_features_mma,
+                0xA408_8B01 ^ (num_experts_mma as u64),
+                0.35,
+            );
+            let w_bf16_mma: Vec<u16> = w_f32_mma.iter().map(|&v| bf16_bits(v)).collect();
+            let w_buf_mma = device
+                .buffer_from_bytes(&u16_bytes(&w_bf16_mma))
+                .map_err(|e| gpu_err("router_mma_w", e))?;
+
+            for &rows in &[2usize, 7, 8, 9, 16] {
+                let mut x_in = prng_f32(
+                    rows * in_features_mma,
+                    0xA408_8B10 ^ ((rows as u64) << 8) ^ (num_experts_mma as u64),
+                    1.2,
+                );
+                let mut ref_router = vec![0.0f32; rows * num_experts_mma];
+                let mut ref_shared = vec![0.0f32; rows];
+                for r in 0..rows {
+                    for c in 0..total_out_mma {
+                        let mut acc = 0.0f64;
+                        for k in 0..in_features_mma {
+                            acc += f64::from(x_in[r * in_features_mma + k])
+                                * f64::from(bf16_to_f32(w_bf16_mma[c * in_features_mma + k]));
+                        }
+                        if c < num_experts_mma {
+                            ref_router[r * num_experts_mma + c] = acc as f32;
+                        } else {
+                            ref_shared[r] = acc as f32;
+                        }
+                    }
+                }
+                let x_buf = device
+                    .buffer_from_bytes(&f32_bytes(&x_in))
+                    .map_err(|e| gpu_err("router_mma_x", e))?;
+                let r_buf = device
+                    .buffer(rows * num_experts_mma * 4)
+                    .map_err(|e| gpu_err("router_mma_out", e))?;
+                let sg_buf = device
+                    .buffer(rows * 4)
+                    .map_err(|e| gpu_err("router_mma_shared", e))?;
+                let xh_buf = device
+                    .buffer(rows * in_features_mma * 2)
+                    .map_err(|e| gpu_err("router_mma_xh", e))?;
+
+                for &with_xh in &[false, true] {
+                    let enc = device
+                        .encode()
+                        .map_err(|e| gpu_err("encode router_mma", e))?;
+                    encode_bf16_router_shared_gate_f16x(
+                        &enc,
+                        rows,
+                        num_experts_mma,
+                        in_features_mma,
+                        &x_buf,
+                        &w_buf_mma,
+                        &r_buf,
+                        &sg_buf,
+                        with_xh.then_some(&xh_buf),
+                    )
+                    .map_err(|e| gpu_err("bf16_router_shared_gate_mma_f32", e))?;
+                    enc.finish().map_err(|e| gpu_err("finish router_mma", e))?;
+
+                    let mut got_router = read_f32_vec(&r_buf, rows * num_experts_mma)?;
+                    let mut got_shared = read_f32_vec(&sg_buf, rows)?;
+                    let (a1, r1) = check_parity(
+                        &format!(
+                            "bf16_router_shared_gate_mma_f32.router(E={num_experts_mma},K={in_features_mma},rows={rows},xh={with_xh})"
+                        ),
+                        &ref_router,
+                        &mut got_router,
+                        1.0e-4,
+                        1.0e-4,
+                        false,
+                    )?;
+                    let (a2, r2) = check_parity(
+                        &format!(
+                            "bf16_router_shared_gate_mma_f32.shared(E={num_experts_mma},K={in_features_mma},rows={rows},xh={with_xh})"
+                        ),
+                        &ref_shared,
+                        &mut got_shared,
+                        1.0e-4,
+                        1.0e-4,
+                        false,
+                    )?;
+                    worst_abs = worst_abs.max(a1).max(a2);
+                    worst_rel = worst_rel.max(r1).max(r2);
+                    cases += 2;
+
+                    if rows == 8 && with_xh && num_experts_mma == 256 && in_features_mma == 640 {
+                        let mut pert_router = read_f32_vec(&r_buf, rows * num_experts_mma)?;
+                        if check_parity(
+                            "bf16_router_shared_gate_mma_f32_neg_ctrl",
+                            &ref_router,
+                            &mut pert_router,
+                            1.0e-4,
+                            1.0e-4,
+                            true,
+                        )
+                        .is_ok()
+                        {
+                            return Err(
+                                "bf16_router_shared_gate_mma_f32 negative control was not rejected"
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+
+                // Saturation check on `x_half_out` from `bf16_router_shared_gate_mma_f32`.
+                x_in[0] = 80_000.0;
+                x_in[1] = -80_000.0;
+                let x_sat_buf = device
+                    .buffer_from_bytes(&f32_bytes(&x_in))
+                    .map_err(|e| gpu_err("router_mma_x_sat", e))?;
+                let enc = device
+                    .encode()
+                    .map_err(|e| gpu_err("encode router_mma sat", e))?;
+                encode_bf16_router_shared_gate_f16x(
+                    &enc,
+                    rows,
+                    num_experts_mma,
+                    in_features_mma,
+                    &x_sat_buf,
+                    &w_buf_mma,
+                    &r_buf,
+                    &sg_buf,
+                    Some(&xh_buf),
+                )
+                .map_err(|e| gpu_err("bf16_router_shared_gate_mma_f32 sat", e))?;
+                enc.finish()
+                    .map_err(|e| gpu_err("finish router_mma sat", e))?;
+                let got_xh_bits = read_u16_vec(&xh_buf, rows * in_features_mma)?;
+                let v0 = f16_to_f32(got_xh_bits[0]);
+                let v1 = f16_to_f32(got_xh_bits[1]);
+                if (v0 - 65504.0).abs() > 1e-3 || (v1 + 65504.0).abs() > 1e-3 {
+                    return Err(format!(
+                        "bf16_router_shared_gate_mma_f32 x_half saturation failed: got ({v0}, {v1})"
+                    ));
+                }
+                cases += 1;
+            }
+        }
+
+        // 8c. `hc_inject_scale_add_rmsnorm_f16` single-output (`write_norm_f32 = false`):
+        //     must leave FP32 `norm_out` untouched while writing exact `hyper_out` and `norm_half`.
+        {
+            let tokens_f16 = 7usize;
+            let streams_f16 = 4usize;
+            let hidden_f16 = 128usize;
+            let eps_f16 = 1e-6f32;
+            let total_elems = tokens_f16 * streams_f16 * hidden_f16;
+            let hyper_in = prng_f32(total_elems, 0xA408_8C01, 0.7);
+            let branch = prng_f32(tokens_f16 * hidden_f16, 0xA408_8C02, 0.5);
+            let inject_w = prng_f32(tokens_f16 * streams_f16, 0xA408_8C03, 0.8);
+            let norm_w = prng_f32(streams_f16 * hidden_f16, 0xA408_8C04, 0.4);
+            let sentinel = 77.25f32;
+            let sentinel_vec = vec![sentinel; total_elems];
+
+            let h_in_buf = device
+                .buffer_from_bytes(&f32_bytes(&hyper_in))
+                .map_err(|e| gpu_err("hc_f16_only h_in", e))?;
+            let b_buf = device
+                .buffer_from_bytes(&f32_bytes(&branch))
+                .map_err(|e| gpu_err("hc_f16_only branch", e))?;
+            let iw_buf = device
+                .buffer_from_bytes(&f32_bytes(&inject_w))
+                .map_err(|e| gpu_err("hc_f16_only inject_w", e))?;
+            let nw_buf = device
+                .buffer_from_bytes(&f32_bytes(&norm_w))
+                .map_err(|e| gpu_err("hc_f16_only norm_w", e))?;
+            let h_out_buf = device
+                .buffer(total_elems * 4)
+                .map_err(|e| gpu_err("hc_f16_only h_out", e))?;
+            let n_out_buf = device
+                .buffer_from_bytes(&f32_bytes(&sentinel_vec))
+                .map_err(|e| gpu_err("hc_f16_only n_out", e))?;
+            let n_half_buf = device
+                .buffer(total_elems * 2)
+                .map_err(|e| gpu_err("hc_f16_only n_half", e))?;
+
+            let shape =
+                metal::nn::HcInjectRmsNormShape::new(tokens_f16, streams_f16, hidden_f16, eps_f16)
+                    .map_err(|e| gpu_err("hc_f16_only shape", e))?;
+            let enc = device.encode().map_err(|e| gpu_err("hc_f16_only enc", e))?;
+            let _ = metal::nn::gated_hc::encode_hc_inject_scale_add_rmsnorm_f16_only_into(
+                &enc,
+                shape,
+                &h_in_buf,
+                &b_buf,
+                &iw_buf,
+                &nw_buf,
+                &h_out_buf,
+                &n_out_buf,
+                &n_half_buf,
+            )
+            .map_err(|e| gpu_err("hc_f16_only encode", e))?;
+            enc.finish().map_err(|e| gpu_err("hc_f16_only finish", e))?;
+
+            let got_n_out = read_f32_vec(&n_out_buf, total_elems)?;
+            if got_n_out.iter().any(|&v| v != sentinel) {
+                return Err(
+                    "hc_inject_scale_add_rmsnorm_f16_only unexpectedly wrote FP32 norm_out".into(),
+                );
+            }
+            let mut ref_hyper = vec![0.0f32; total_elems];
+            let mut ref_nh = vec![0.0f32; total_elems];
+            for t in 0..tokens_f16 {
+                for s in 0..streams_f16 {
+                    let row = t * streams_f16 + s;
+                    let w = f64::from(inject_w[row]);
+                    let mut sq = 0.0f64;
+                    for d in 0..hidden_f16 {
+                        let u = f64::from(hyper_in[row * hidden_f16 + d])
+                            + w * f64::from(branch[t * hidden_f16 + d]);
+                        ref_hyper[row * hidden_f16 + d] = u as f32;
+                        sq += u * u;
+                    }
+                    let inv_rms = 1.0 / (sq / hidden_f16 as f64 + f64::from(eps_f16)).sqrt();
+                    for d in 0..hidden_f16 {
+                        let n = f64::from(ref_hyper[row * hidden_f16 + d])
+                            * inv_rms
+                            * f64::from(norm_w[s * hidden_f16 + d]);
+                        ref_nh[row * hidden_f16 + d] = n as f32;
+                    }
+                }
+            }
+            let mut got_hyper = read_f32_vec(&h_out_buf, total_elems)?;
+            let got_nh_bits = read_u16_vec(&n_half_buf, total_elems)?;
+            let mut got_nh: Vec<f32> = got_nh_bits.into_iter().map(f16_to_f32).collect();
+            let (ah, rh) = check_parity(
+                "hc_inject_scale_add_rmsnorm_f16_only.hyper",
+                &ref_hyper,
+                &mut got_hyper,
+                1.0e-5,
+                1.0e-5,
+                false,
+            )?;
+            let (an, rn) = check_parity(
+                "hc_inject_scale_add_rmsnorm_f16_only.norm_half",
+                &ref_nh,
+                &mut got_nh,
+                2.0e-3,
+                2.0e-3,
+                false,
+            )?;
+            worst_abs = worst_abs.max(ah).max(an);
+            worst_rel = worst_rel.max(rh).max(rn);
+            cases += 2;
         }
     }
 
@@ -4103,8 +4372,10 @@ pub(super) fn verify_gated_hc_block_sparse(
 }
 
 /// Dedicated verification and negative-control suite for GPU SplitMix64 n-gram
-/// hashing (`ngram_hash_splitmix64_u32`) and 2-buffer SoA raw Q4G64 row-cache
-/// gather (`row_cache_gather_q4g64_f32`, BF16/F16 scales + OOB sentinel guard).
+/// hashing (`ngram_hash_splitmix64_u32`) and 2-buffer SoA raw affine `G64`
+/// row-cache gather (`row_cache_gather_q4g64_f32` and
+/// `row_cache_gather_affine_g64_f32` across `Q4/Q5/Q6/Q8`, BF16/F16 scales,
+/// unaligned `192`-dim rows, and OOB/sentinel guard).
 pub(super) fn verify_ngram_row_cache(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
     const TOL_ABS: f32 = 1.0e-5;
     const TOL_REL: f32 = 1.0e-5;
@@ -4136,6 +4407,7 @@ pub(super) fn verify_ngram_row_cache(inject_perturbation: bool) -> Result<SuiteO
     let device = open_device(&[
         NGRAM_HASH_SPLITMIX64_U32_KERNEL,
         ROW_CACHE_GATHER_Q4G64_F32_KERNEL,
+        ROW_CACHE_GATHER_AFFINE_G64_F32_KERNEL,
     ])?;
 
     let mut cases = 0usize;
@@ -4374,9 +4646,187 @@ pub(super) fn verify_ngram_row_cache(inject_perturbation: bool) -> Result<SuiteO
             TOL_REL,
             do_inject,
         )?;
+        // In normal verify mode (`do_inject == false`), also run a clean self-check
+        // negative-control probe on a perturbed clone (never double-perturbing `got`).
+        if !do_inject {
+            let mut perturbed = got;
+            if check_parity(
+                &format!("row_cache_gather_q4g64_f32(dtype={scale_dtype:?})"),
+                &reference,
+                &mut perturbed,
+                TOL_ABS,
+                TOL_REL,
+                true,
+            )
+            .is_ok()
+            {
+                return Err(
+                    "row_cache_gather_q4g64_f32 negative-control perturbation was not rejected"
+                        .to_owned(),
+                );
+            }
+        }
         worst_abs = worst_abs.max(ag);
         worst_rel = worst_rel.max(rg);
         cases += 1;
+    }
+
+    // 3. row_cache_gather_affine_g64_f32 across Q4/Q5/Q6/Q8, BF16/F16 scales,
+    //    row_width in {64, 128, 192, 256}, sentinel/OOB guards, and negative control.
+    if RowCacheGatherAffineG64Shape::new(
+        4,
+        96,
+        4,
+        RowCacheAffineG64Format::new(RowCacheAffineBits::Q5, RowCacheScaleDtype::Bf16),
+    )
+    .is_ok()
+    {
+        return Err("RowCacheGatherAffineG64Shape accepted non-64-aligned row_width=96".into());
+    }
+
+    let affine_slots = 5usize;
+    let affine_slot_ids = [
+        0u32,
+        4,
+        ROW_CACHE_SENTINEL_SLOT,
+        1,
+        affine_slots as u32,
+        affine_slots as u32 + 7,
+        2,
+        3,
+    ];
+    let affine_slot_buf = device
+        .buffer_from_bytes(
+            &affine_slot_ids
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|e| gpu_err("row_cache_affine.slots", e))?;
+
+    let mut affine_inject = inject_perturbation;
+    for &bits in &[
+        RowCacheAffineBits::Q5,
+        RowCacheAffineBits::Q6,
+        RowCacheAffineBits::Q8,
+        RowCacheAffineBits::Q4,
+    ] {
+        let b_width = bits.bits() as usize;
+        let b_mask = (1u64 << b_width) - 1;
+        for &row_width in &[192usize, 128, 256, 64] {
+            let groups = row_width / 64;
+            let words_per_row = (row_width / 64) * bits.words_per_group();
+            let packed_u32: Vec<u32> = (0..affine_slots * words_per_row)
+                .map(|i| {
+                    (i as u32)
+                        .wrapping_mul(0x2468_ACE1 ^ ((b_width as u32) << 24))
+                        .wrapping_add(0x1357_9BDF ^ (row_width as u32))
+                })
+                .collect();
+            let packed_buf = device
+                .buffer_from_bytes(
+                    &packed_u32
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect::<Vec<_>>(),
+                )
+                .map_err(|e| gpu_err("row_cache_affine.packed", e))?;
+            let out_f32 = device
+                .buffer(affine_slot_ids.len() * row_width * 4)
+                .map_err(|e| gpu_err("row_cache_affine.out", e))?;
+
+            for &scale_dtype in &[RowCacheScaleDtype::Bf16, RowCacheScaleDtype::F16] {
+                let format = RowCacheAffineG64Format::new(bits, scale_dtype);
+                let mut meta_u16 = vec![0u16; affine_slots * groups * 2];
+                for s in 0..affine_slots {
+                    for g in 0..groups {
+                        let sc = 0.03125f32 * ((s * groups + g + 1) as f32);
+                        let bi = -0.1875f32 + 0.0625f32 * ((s + g * 2) as f32);
+                        let (sb, bb) = match scale_dtype {
+                            RowCacheScaleDtype::Bf16 => (bf16_bits(sc), bf16_bits(bi)),
+                            RowCacheScaleDtype::F16 => (f32_to_f16_bits(sc), f32_to_f16_bits(bi)),
+                        };
+                        let idx = (s * groups + g) * 2;
+                        meta_u16[idx] = sb;
+                        meta_u16[idx + 1] = bb;
+                    }
+                }
+                let meta_buf = device
+                    .buffer_from_bytes(&u16_bytes(&meta_u16))
+                    .map_err(|e| gpu_err("row_cache_affine.meta", e))?;
+                let shape = RowCacheGatherAffineG64Shape::new(
+                    affine_slot_ids.len(),
+                    row_width,
+                    affine_slots,
+                    format,
+                )
+                .map_err(|e| gpu_err("row_cache_affine.shape", e))?;
+                let enc = device
+                    .encode()
+                    .map_err(|e| gpu_err("row_cache_affine.enc", e))?;
+                encode_row_cache_gather_affine_g64_f32(
+                    &enc,
+                    shape,
+                    &affine_slot_buf,
+                    &packed_buf,
+                    &meta_buf,
+                    &out_f32,
+                )
+                .map_err(|e| gpu_err("row_cache_gather_affine_g64_f32", e))?;
+                enc.finish()
+                    .map_err(|e| gpu_err("row_cache_affine.finish", e))?;
+
+                let mut got = read_f32_vec(&out_f32, affine_slot_ids.len() * row_width)?;
+                let mut reference = vec![0.0f32; affine_slot_ids.len() * row_width];
+                for (r, &slot) in affine_slot_ids.iter().enumerate() {
+                    if slot == ROW_CACHE_SENTINEL_SLOT || (slot as usize) >= affine_slots {
+                        continue;
+                    }
+                    let s = slot as usize;
+                    let row_words = &packed_u32[s * words_per_row..(s + 1) * words_per_row];
+                    for col in 0..row_width {
+                        let bit_pos = col * b_width;
+                        let w_idx = bit_pos >> 5;
+                        let sh = bit_pos & 31;
+                        let w0 = u64::from(row_words[w_idx]);
+                        let w1 = if sh + b_width > 32 {
+                            u64::from(row_words[w_idx + 1])
+                        } else {
+                            0
+                        };
+                        let q = (((w0 | (w1 << 32)) >> sh) & b_mask) as f32;
+                        let g = col / 64;
+                        let m = (s * groups + g) * 2;
+                        let (sc, bi) = match scale_dtype {
+                            RowCacheScaleDtype::Bf16 => (
+                                f32::from_bits((meta_u16[m] as u32) << 16),
+                                f32::from_bits((meta_u16[m + 1] as u32) << 16),
+                            ),
+                            RowCacheScaleDtype::F16 => (
+                                f16_bits_to_f32(meta_u16[m]),
+                                f16_bits_to_f32(meta_u16[m + 1]),
+                            ),
+                        };
+                        reference[r * row_width + col] = q.mul_add(sc, bi);
+                    }
+                }
+                let do_inject = affine_inject;
+                affine_inject = false;
+                let (ag, rg) = check_parity(
+                    &format!(
+                        "row_cache_gather_affine_g64_f32(bits={bits:?},dtype={scale_dtype:?},w={row_width})"
+                    ),
+                    &reference,
+                    &mut got,
+                    TOL_ABS,
+                    TOL_REL,
+                    do_inject,
+                )?;
+                worst_abs = worst_abs.max(ag);
+                worst_rel = worst_rel.max(rg);
+                cases += 1;
+            }
+        }
     }
 
     Ok(SuiteOutcome::Passed {
@@ -4436,6 +4886,7 @@ pub(super) fn verify_q6_q8_small_m_and_gdn_f32(
         encode_hc_up_gated_mix_q8_g64_m16,
         encode_q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16,
         encode_q8_matmul_sg_tensor_m16_sk8_part, HC_UP_GATED_MIX_Q8_G64_M16_KERNEL,
+        HC_UP_GATED_MIX_Q8_G64_R32_KERNEL,
         Q6_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
         Q8_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL,
     };
@@ -4449,21 +4900,35 @@ pub(super) fn verify_q6_q8_small_m_and_gdn_f32(
     const TOL_ABS: f32 = 8e-3;
     const TOL_REL: f32 = 8e-3;
 
+    let probe = open_device(&[])?;
+    let is_tensor_ops =
+        metal::nn::HardwareTier::from_device(&probe) == metal::nn::HardwareTier::TensorOps;
+    drop(probe);
+
     let mut kernels = required_gated_hc_kernels();
     kernels.extend_from_slice(GDN_TREE_KERNELS);
     for k in [
-        "f32_to_f16",
         "gdn_gates",
         "conv1d_silu_deferred",
         "gdn_step_deferred",
         "normalize_qk",
         NORMALIZE_QK_WARP_KERNEL,
-        Q8_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL,
-        HC_UP_GATED_MIX_Q8_G64_M16_KERNEL,
-        Q6_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
     ] {
         if !kernels.contains(&k) {
             kernels.push(k);
+        }
+    }
+    if is_tensor_ops {
+        for k in [
+            "f32_to_f16",
+            Q8_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL,
+            HC_UP_GATED_MIX_Q8_G64_M16_KERNEL,
+            HC_UP_GATED_MIX_Q8_G64_R32_KERNEL,
+            Q6_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
+        ] {
+            if !kernels.contains(&k) {
+                kernels.push(k);
+            }
         }
     }
     let device = open_device(&kernels)?;
@@ -4507,8 +4972,10 @@ pub(super) fn verify_q6_q8_small_m_and_gdn_f32(
             &enc, rows, hv, dv, 1e-6, &delta_b, &z_b, None, &nw_b, &out_f32,
         )
         .map_err(|e| gpu_err("gdn_norm_sigmoid_f32", e))?;
-        encode_f32_to_f16(&enc, &out_f32, &ref_f16, rows, cols)
-            .map_err(|e| gpu_err("f32_to_f16", e))?;
+        if is_tensor_ops {
+            encode_f32_to_f16(&enc, &out_f32, &ref_f16, rows, cols)
+                .map_err(|e| gpu_err("f32_to_f16", e))?;
+        }
         encode_gdn_norm_sigmoid_to_f16(
             &enc, rows, hv, dv, 1e-6, &delta_b, &z_b, None, &nw_b, &got_f16,
         )
@@ -4516,7 +4983,14 @@ pub(super) fn verify_q6_q8_small_m_and_gdn_f32(
         enc.finish()
             .map_err(|e| gpu_err("gdn_norm_f16.finish", e))?;
 
-        let ref_vals = read_f16_as_f32_vec(&ref_f16, rows * cols)?;
+        let ref_vals = if is_tensor_ops {
+            read_f16_as_f32_vec(&ref_f16, rows * cols)?
+        } else {
+            read_f32_vec(&out_f32, rows * cols)?
+                .into_iter()
+                .map(|v| f16_to_f32(f32_to_f16_bits(v)))
+                .collect()
+        };
         let mut got_vals = read_f16_as_f32_vec(&got_f16, rows * cols)?;
         let (ag, rg) = check_parity(
             "gdn_norm_sigmoid_to_f16",
@@ -5543,9 +6017,8 @@ pub(super) fn verify_q6_q8_small_m_and_gdn_f32(
             }
         }
 
-        // 3b. 2D-tiled prefill `hc_up_gated_mix_q8_g64_m16` (`M = 35`, spans 3 `BM=16` tiles).
-        {
-            let rows = 35usize;
+        // 3b. `hc_up_gated_mix_q8_g64_r32` (`M = 24, 32`) and 2D-tiled prefill `m16` (`M = 35`).
+        for &rows in &[24usize, 32, 35] {
             let hc_count = 4usize;
             let hidden = 128usize;
             let hc_hidden = hc_count * hidden;
@@ -5619,7 +6092,7 @@ pub(super) fn verify_q6_q8_small_m_and_gdn_f32(
 
             let mut got_mixed = read_f32_vec(&mixed_b, rows * hidden)?;
             let (ag, rg) = check_parity(
-                "hc_up_gated_mix_q8_g64_m16(M=35)",
+                &format!("hc_up_gated_mix_q8_g64_m16(M={rows})"),
                 &cpu_mixed,
                 &mut got_mixed,
                 TOL_ABS,
@@ -5746,7 +6219,7 @@ pub(super) fn verify_q6_q8_small_m_and_gdn_f32(
     })
 }
 
-fn f32_to_f16_bits(v: f32) -> u16 {
+pub(super) fn f32_to_f16_bits(v: f32) -> u16 {
     let b = v.to_bits();
     let sign = ((b >> 16) & 0x8000) as u16;
     let exp = ((b >> 23) & 0xFF) as i32;
@@ -6781,6 +7254,734 @@ pub(super) fn verify_affine_g64_small_m_matrix(
                 }
             }
         }
+    }
+
+    Ok(SuiteOutcome::Passed {
+        cases,
+        max_abs: worst_abs,
+        max_rel: worst_rel,
+        tol_abs: TOL_ABS,
+        tol_rel: TOL_REL,
+    })
+}
+
+/// Build a deterministic branched speculative tree of width `tokens` (`1..=16`)
+/// together with its exact 4-tap `conv_idx` gather table (`[tokens, 4]`).
+fn build_verify_tree_parents_and_conv_idx(tokens: usize, seed: u64) -> (Vec<i32>, Vec<i32>) {
+    let mut parents = Vec::with_capacity(tokens);
+    for r in 0..tokens {
+        if r == 0 {
+            parents.push(-1);
+        } else if r <= 2 {
+            parents.push((r - 1) as i32);
+        } else if (r as u64 + seed).is_multiple_of(3) {
+            // Side branch from an ancestor strictly `< r - 1`.
+            parents.push(((r - 1) / 2) as i32);
+        } else {
+            parents.push((r - 1) as i32);
+        }
+    }
+    let mut conv_idx = Vec::with_capacity(tokens * 4);
+    for r in 0..tokens {
+        // Genie `gdn_deferred_prep_tree_tap4` convention:
+        // `0 -> s0, 1 -> s1, 2 -> s2, 3 + node -> current step row node`.
+        let mut chain = [0i32; 4];
+        chain[3] = 3 + r as i32;
+        let mut cur = parents[r];
+        let mut hist_slot = 2i32;
+        for tap in (0..3).rev() {
+            if cur >= 0 {
+                chain[tap] = 3 + cur;
+                cur = parents[cur as usize];
+            } else {
+                chain[tap] = hist_slot;
+                hist_slot -= 1;
+            }
+        }
+        conv_idx.extend_from_slice(&chain);
+    }
+    (parents, conv_idx)
+}
+
+/// Verify single-dispatch TG-SRAM fused GDN speculative decode (`S7b`):
+/// `gdn_decode_deferred_f32_batched8_sg{8,16}` and
+/// `gdn_decode_tree_wy_deferred_f32_batched8_sg{8,16}` against the shipped
+/// 3-kernel reference (`gdn_deferred_prep_{tree_,}f32_batched8` +
+/// `gdn_step_{tree_wy_,}deferred_batched8` + `gdn_norm_sigmoid_to_f16`).
+///
+/// Covers `tokens in {1, 5, 8, 16}`, `pending in {0, 3, 8}`, linear and branched
+/// tree topologies (including mixed batches), `num_lanes in {1, 2, 4, 8}`,
+/// double-buffered `conv_state` ping-pong (`key_repeat = 2`), both `_sg8` and
+/// `_sg16`, and a perturbed-decay negative control.
+pub(super) fn verify_gdn_decode_fused_sg8_sg16(
+    inject_perturbation: bool,
+) -> Result<SuiteOutcome, String> {
+    const TOL_ABS: f32 = 1e-4;
+    const TOL_REL: f32 = 1e-4;
+
+    let kernels = required_gated_hc_kernels();
+    let device = open_device(&kernels)?;
+
+    let eps = 1e-6f32;
+    let dk = 128usize;
+    let dv = 128usize;
+    let cap_rows = 16usize;
+
+    let mut cases = 0usize;
+    let mut worst_abs = 0.0f32;
+    let mut worst_rel = 0.0f32;
+
+    // Matrix covering tokens in {1, 5, 8, 16}, pending in {0, 3, 8},
+    // lanes in {1, 2, 4, 8}, linear & branched tree, and both key_repeat=2
+    // geometries (compact 4v/2k and full Qwen4 32v/16k).
+    struct CaseCfg {
+        name: &'static str,
+        v_heads: usize,
+        k_heads: usize,
+        tokens: &'static [usize],
+        pending: &'static [usize],
+        is_tree: &'static [bool],
+        use_tree_kernel: bool,
+        schedule: GdnDecodeWarpSchedule,
+        cur_slot_init: usize,
+        cur_conv_slot_init: usize,
+        seed: u64,
+    }
+
+    let matrix = [
+        CaseCfg {
+            name: "linear_1lane_t1_p0_sg16",
+            v_heads: 32,
+            k_heads: 16,
+            tokens: &[1],
+            pending: &[0],
+            is_tree: &[false],
+            use_tree_kernel: false,
+            schedule: GdnDecodeWarpSchedule::Sg16,
+            cur_slot_init: 0,
+            cur_conv_slot_init: 0,
+            seed: 0x7B01,
+        },
+        CaseCfg {
+            name: "linear_1lane_t5_p3_sg16",
+            v_heads: 32,
+            k_heads: 16,
+            tokens: &[5],
+            pending: &[3],
+            is_tree: &[false],
+            use_tree_kernel: false,
+            schedule: GdnDecodeWarpSchedule::Sg16,
+            cur_slot_init: 1,
+            cur_conv_slot_init: 1,
+            seed: 0x7B02,
+        },
+        CaseCfg {
+            name: "linear_1lane_t8_p8_sg8",
+            v_heads: 32,
+            k_heads: 16,
+            tokens: &[8],
+            pending: &[8],
+            is_tree: &[false],
+            use_tree_kernel: false,
+            schedule: GdnDecodeWarpSchedule::Sg8,
+            cur_slot_init: 0,
+            cur_conv_slot_init: 1,
+            seed: 0x7B03,
+        },
+        CaseCfg {
+            name: "linear_1lane_t16_p3_sg16",
+            v_heads: 32,
+            k_heads: 16,
+            tokens: &[16],
+            pending: &[3],
+            is_tree: &[false],
+            use_tree_kernel: false,
+            schedule: GdnDecodeWarpSchedule::Sg16,
+            cur_slot_init: 1,
+            cur_conv_slot_init: 0,
+            seed: 0x7B04,
+        },
+        CaseCfg {
+            name: "linear_4lanes_mixed_tp_sg8",
+            v_heads: 8,
+            k_heads: 4,
+            tokens: &[1, 5, 8, 16],
+            pending: &[0, 3, 8, 3],
+            is_tree: &[false, false, false, false],
+            use_tree_kernel: false,
+            schedule: GdnDecodeWarpSchedule::Sg8,
+            cur_slot_init: 0,
+            cur_conv_slot_init: 0,
+            seed: 0x7B05,
+        },
+        CaseCfg {
+            name: "linear_8lanes_sg8",
+            v_heads: 4,
+            k_heads: 2,
+            tokens: &[1, 5, 8, 16, 8, 5, 1, 16],
+            pending: &[0, 3, 8, 0, 3, 8, 3, 8],
+            is_tree: &[false; 8],
+            use_tree_kernel: false,
+            schedule: GdnDecodeWarpSchedule::Sg8,
+            cur_slot_init: 1,
+            cur_conv_slot_init: 1,
+            seed: 0x7B06,
+        },
+        CaseCfg {
+            name: "tree_1lane_t8_p0_sg16",
+            v_heads: 32,
+            k_heads: 16,
+            tokens: &[8],
+            pending: &[0],
+            is_tree: &[true],
+            use_tree_kernel: true,
+            schedule: GdnDecodeWarpSchedule::Sg16,
+            cur_slot_init: 0,
+            cur_conv_slot_init: 0,
+            seed: 0x7B11,
+        },
+        CaseCfg {
+            name: "tree_1lane_t16_p8_sg16",
+            v_heads: 32,
+            k_heads: 16,
+            tokens: &[16],
+            pending: &[8],
+            is_tree: &[true],
+            use_tree_kernel: true,
+            schedule: GdnDecodeWarpSchedule::Sg16,
+            cur_slot_init: 1,
+            cur_conv_slot_init: 1,
+            seed: 0x7B12,
+        },
+        CaseCfg {
+            name: "tree_2lanes_mixed_t5_t16_sg8",
+            v_heads: 16,
+            k_heads: 8,
+            tokens: &[5, 16],
+            pending: &[3, 0],
+            is_tree: &[true, false],
+            use_tree_kernel: true,
+            schedule: GdnDecodeWarpSchedule::Sg8,
+            cur_slot_init: 0,
+            cur_conv_slot_init: 1,
+            seed: 0x7B13,
+        },
+        CaseCfg {
+            name: "tree_4lanes_mixed_sg8",
+            v_heads: 8,
+            k_heads: 4,
+            tokens: &[1, 5, 8, 16],
+            pending: &[0, 3, 8, 3],
+            is_tree: &[false, true, true, true],
+            use_tree_kernel: true,
+            schedule: GdnDecodeWarpSchedule::Sg8,
+            cur_slot_init: 1,
+            cur_conv_slot_init: 0,
+            seed: 0x7B14,
+        },
+        CaseCfg {
+            name: "tree_8lanes_mixed_sg8",
+            v_heads: 4,
+            k_heads: 2,
+            tokens: &[1, 5, 8, 16, 5, 8, 16, 1],
+            pending: &[0, 3, 8, 3, 8, 0, 8, 3],
+            is_tree: &[true, false, true, true, false, true, true, false],
+            use_tree_kernel: true,
+            schedule: GdnDecodeWarpSchedule::Sg8,
+            cur_slot_init: 0,
+            cur_conv_slot_init: 0,
+            seed: 0x7B15,
+        },
+    ];
+
+    for (case_idx, cfg) in matrix.iter().enumerate() {
+        let num_lanes = cfg.tokens.len();
+        let key_dim = cfg.k_heads * dk;
+        let val_dim = cfg.v_heads * dv;
+        let conv_dim = 2 * key_dim + val_dim;
+        let total_rows: usize = cfg.tokens.iter().sum();
+
+        // Inputs kept modest so FP16 output rounding is well within `< 1e-4`.
+        let qkv_data = prng_f32(total_rows * conv_dim, cfg.seed + 1, 0.20);
+        let z_data = prng_f32(total_rows * val_dim, cfg.seed + 2, 0.35);
+        let a_data = prng_f32(total_rows * cfg.v_heads, cfg.seed + 3, 0.25);
+        let b_data = prng_f32(total_rows * cfg.v_heads, cfg.seed + 4, 0.25);
+        let conv_w_f32 = prng_f32(conv_dim * 4, cfg.seed + 5, 0.18);
+        let conv_w_u16: Vec<u16> = conv_w_f32.iter().map(|&v| bf16_bits(v)).collect();
+        let a_log_data = prng_f32(cfg.v_heads, cfg.seed + 6, 0.15);
+        let dt_bias_data = prng_f32(cfg.v_heads, cfg.seed + 7, 0.15);
+        let norm_w_data: Vec<f32> = prng_f32(dv, cfg.seed + 8, 0.12)
+            .into_iter()
+            .map(|v| 0.25 + v)
+            .collect();
+
+        let qkv_buf = device
+            .buffer_from_bytes(&f32_bytes(&qkv_data))
+            .map_err(|e| gpu_err("gdn_fused.qkv", e))?;
+        let z_buf = device
+            .buffer_from_bytes(&f32_bytes(&z_data))
+            .map_err(|e| gpu_err("gdn_fused.z", e))?;
+        let a_buf = device
+            .buffer_from_bytes(&f32_bytes(&a_data))
+            .map_err(|e| gpu_err("gdn_fused.a", e))?;
+        let b_buf = device
+            .buffer_from_bytes(&f32_bytes(&b_data))
+            .map_err(|e| gpu_err("gdn_fused.b", e))?;
+        let conv_w_buf = device
+            .buffer_from_bytes(&u16_bytes(&conv_w_u16))
+            .map_err(|e| gpu_err("gdn_fused.conv_w", e))?;
+        let a_log_ref_buf = device
+            .buffer_from_bytes(&f32_bytes(&a_log_data))
+            .map_err(|e| gpu_err("gdn_fused.a_log_ref", e))?;
+        // Negative control: perturb `a_log` (decay) on the fused kernel for case 0.
+        let mut a_log_fused_data = a_log_data.clone();
+        if inject_perturbation && case_idx == 0 {
+            for v in &mut a_log_fused_data {
+                *v += 0.5;
+            }
+        }
+        let a_log_fused_buf = device
+            .buffer_from_bytes(&f32_bytes(&a_log_fused_data))
+            .map_err(|e| gpu_err("gdn_fused.a_log_fused", e))?;
+        let dt_bias_buf = device
+            .buffer_from_bytes(&f32_bytes(&dt_bias_data))
+            .map_err(|e| gpu_err("gdn_fused.dt_bias", e))?;
+        let norm_w_buf = device
+            .buffer_from_bytes(&f32_bytes(&norm_w_data))
+            .map_err(|e| gpu_err("gdn_fused.norm_w", e))?;
+
+        let conv_elems = 3 * conv_dim;
+        let rec_elems = cfg.v_heads * dv * dk;
+        let slab_floats = gdn_deferred_slab_bytes(cap_rows, conv_dim, cfg.v_heads) / 4;
+
+        let mut ref_conv_bufs = Vec::with_capacity(num_lanes);
+        let mut ref_rec_bufs = Vec::with_capacity(num_lanes);
+        let mut ref_slab_bufs = Vec::with_capacity(num_lanes);
+        let mut fused_conv_slabs = Vec::with_capacity(num_lanes);
+        let mut fused_rec_bufs = Vec::with_capacity(num_lanes);
+        let mut fused_slab_bufs = Vec::with_capacity(num_lanes);
+        let mut conv_idx_bufs: Vec<Option<Buffer>> = Vec::with_capacity(num_lanes);
+        let mut parent_bufs: Vec<Option<Buffer>> = Vec::with_capacity(num_lanes);
+        let mut row_offsets = Vec::with_capacity(num_lanes);
+        let mut row_cursor = 0usize;
+
+        for l in 0..num_lanes {
+            row_offsets.push(row_cursor);
+            row_cursor += cfg.tokens[l];
+            let lseed = cfg.seed + ((l as u64 + 1) << 8);
+            let conv_init = prng_f32(conv_elems, lseed + 11, 0.15);
+            let rec_init = prng_f32(rec_elems, lseed + 12, 0.08);
+            let mut slab_init = prng_f32(slab_floats, lseed + 13, 0.10);
+            // Keep pending `g` in (0.2, 0.9) and `beta` in (0.1, 0.8) so pending fold is realistic.
+            let slot_floats = cap_rows * (2 * conv_dim + 2 * cfg.v_heads);
+            let cur_slot = (cfg.cur_slot_init + l) & 1;
+            let base = cur_slot * slot_floats;
+            let g_off = base + 2 * cap_rows * conv_dim;
+            let b_off = g_off + cap_rows * cfg.v_heads;
+            for i in 0..(cap_rows * cfg.v_heads) {
+                slab_init[g_off + i] = 0.5 + slab_init[g_off + i].abs().min(0.4);
+                slab_init[b_off + i] = 0.3 + slab_init[b_off + i].abs().min(0.4);
+            }
+
+            ref_conv_bufs.push(
+                device
+                    .buffer_from_bytes(&f32_bytes(&conv_init))
+                    .map_err(|e| gpu_err("gdn_fused.ref_conv", e))?,
+            );
+            ref_rec_bufs.push(
+                device
+                    .buffer_from_bytes(&f32_bytes(&rec_init))
+                    .map_err(|e| gpu_err("gdn_fused.ref_rec", e))?,
+            );
+            ref_slab_bufs.push(
+                device
+                    .buffer_from_bytes(&f32_bytes(&slab_init))
+                    .map_err(|e| gpu_err("gdn_fused.ref_slab", e))?,
+            );
+
+            // Double-buffered conv_state slab with `conv_init` loaded into `cur_conv_slot`
+            // and opposite slot poisoned with distinct sentinels so any read-from-wrong-slot
+            // bug fails immediately.
+            let cur_conv_slot = (cfg.cur_conv_slot_init + l) & 1;
+            let mut conv_slab_init = vec![-7.75f32; 2 * conv_elems];
+            conv_slab_init[cur_conv_slot * conv_elems..(cur_conv_slot + 1) * conv_elems]
+                .copy_from_slice(&conv_init);
+            fused_conv_slabs.push(
+                device
+                    .buffer_from_bytes(&f32_bytes(&conv_slab_init))
+                    .map_err(|e| gpu_err("gdn_fused.conv_slab", e))?,
+            );
+            fused_rec_bufs.push(
+                device
+                    .buffer_from_bytes(&f32_bytes(&rec_init))
+                    .map_err(|e| gpu_err("gdn_fused.rec", e))?,
+            );
+            fused_slab_bufs.push(
+                device
+                    .buffer_from_bytes(&f32_bytes(&slab_init))
+                    .map_err(|e| gpu_err("gdn_fused.slab", e))?,
+            );
+
+            if cfg.is_tree[l] {
+                let (parents, conv_idx) =
+                    build_verify_tree_parents_and_conv_idx(cfg.tokens[l], lseed);
+                conv_idx_bufs.push(Some(
+                    device
+                        .buffer_from_bytes(&i32_bytes(&conv_idx))
+                        .map_err(|e| gpu_err("gdn_fused.conv_idx", e))?,
+                ));
+                parent_bufs.push(Some(
+                    device
+                        .buffer_from_bytes(&i32_bytes(&parents))
+                        .map_err(|e| gpu_err("gdn_fused.parents", e))?,
+                ));
+            } else {
+                conv_idx_bufs.push(None);
+                parent_bufs.push(None);
+            }
+        }
+
+        let ref_delta_buf = device
+            .buffer(total_rows * val_dim * 4)
+            .map_err(|e| gpu_err("gdn_fused.ref_delta", e))?;
+        let ref_out_half = device
+            .buffer(total_rows * val_dim * 2)
+            .map_err(|e| gpu_err("gdn_fused.ref_out_half", e))?;
+        let fused_out_half = device
+            .buffer(total_rows * val_dim * 2)
+            .map_err(|e| gpu_err("gdn_fused.fused_out_half", e))?;
+
+        // Run 3-kernel reference and 1-kernel fused path.
+        let enc = device.encode().map_err(|e| gpu_err("gdn_fused.enc", e))?;
+        let eff_schedule = if cfg.use_tree_kernel {
+            let ref_lanes: Vec<GdnDeferredTreeLaneArg<'_>> = (0..num_lanes)
+                .map(|l| GdnDeferredTreeLaneArg {
+                    lane: GdnDeferredLaneArg {
+                        row_offset: row_offsets[l],
+                        tokens: cfg.tokens[l],
+                        pending_tokens: cfg.pending[l],
+                        cap_rows,
+                        cur_slot: (cfg.cur_slot_init + l) & 1,
+                        conv_state: &ref_conv_bufs[l],
+                        recurrent_state: &ref_rec_bufs[l],
+                        pending_slab: &ref_slab_bufs[l],
+                    },
+                    conv_idx: conv_idx_bufs[l].as_ref(),
+                    parents: parent_bufs[l].as_ref(),
+                })
+                .collect();
+            encode_gdn_deferred_prep_tree_f32_batched8(
+                &enc,
+                &ref_lanes,
+                total_rows,
+                conv_dim,
+                cfg.v_heads,
+                cfg.k_heads,
+                dk,
+                &qkv_buf,
+                &a_buf,
+                &b_buf,
+                &conv_w_buf,
+                &a_log_ref_buf,
+                &dt_bias_buf,
+            )
+            .map_err(|e| gpu_err("gdn_fused.ref_prep_tree", e))?;
+            encode_gdn_step_tree_wy_deferred_batched8(
+                &enc,
+                &ref_lanes,
+                total_rows,
+                cfg.v_heads,
+                dv,
+                dk,
+                cfg.k_heads,
+                &ref_delta_buf,
+            )
+            .map_err(|e| gpu_err("gdn_fused.ref_step_tree", e))?;
+            let _ = encode_gdn_norm_sigmoid_to_f16_into(
+                &enc,
+                total_rows,
+                cfg.v_heads,
+                dv,
+                eps,
+                &ref_delta_buf,
+                &z_buf,
+                None,
+                &norm_w_buf,
+                &ref_out_half,
+            )
+            .map_err(|e| gpu_err("gdn_fused.ref_norm", e))?;
+
+            let fused_lanes: Vec<GdnDecodeDeferredTreeLaneArg<'_>> = (0..num_lanes)
+                .map(|l| GdnDecodeDeferredTreeLaneArg {
+                    lane: GdnDecodeDeferredLaneArg {
+                        row_offset: row_offsets[l],
+                        tokens: cfg.tokens[l],
+                        pending_tokens: cfg.pending[l],
+                        cap_rows,
+                        cur_slot: (cfg.cur_slot_init + l) & 1,
+                        cur_conv_slot: (cfg.cur_conv_slot_init + l) & 1,
+                        conv_state_slab: &fused_conv_slabs[l],
+                        recurrent_state: &fused_rec_bufs[l],
+                        pending_slab: &fused_slab_bufs[l],
+                    },
+                    conv_idx: conv_idx_bufs[l].as_ref(),
+                    parents: parent_bufs[l].as_ref(),
+                })
+                .collect();
+            let eff_schedule = match cfg.schedule {
+                GdnDecodeWarpSchedule::Sg16
+                    if !device
+                        .max_threads_per_threadgroup(
+                            metal::nn::gated_hc::GDN_DECODE_TREE_WY_DEFERRED_F32_BATCHED8_SG16_KERNEL,
+                        )
+                        .is_some_and(|m| m >= 512) =>
+                {
+                    GdnDecodeWarpSchedule::Sg8
+                }
+                other => other,
+            };
+            let _ = encode_gdn_decode_tree_wy_deferred_f32_batched8_into(
+                &enc,
+                &fused_lanes,
+                eff_schedule,
+                total_rows,
+                conv_dim,
+                cfg.v_heads,
+                cfg.k_heads,
+                eps,
+                &qkv_buf,
+                &z_buf,
+                &a_buf,
+                &b_buf,
+                &conv_w_buf,
+                &a_log_fused_buf,
+                &dt_bias_buf,
+                &norm_w_buf,
+                &fused_out_half,
+            )
+            .map_err(|e| gpu_err("gdn_fused.fused_tree", e))?;
+            eff_schedule
+        } else {
+            let ref_lanes: Vec<GdnDeferredLaneArg<'_>> = (0..num_lanes)
+                .map(|l| GdnDeferredLaneArg {
+                    row_offset: row_offsets[l],
+                    tokens: cfg.tokens[l],
+                    pending_tokens: cfg.pending[l],
+                    cap_rows,
+                    cur_slot: (cfg.cur_slot_init + l) & 1,
+                    conv_state: &ref_conv_bufs[l],
+                    recurrent_state: &ref_rec_bufs[l],
+                    pending_slab: &ref_slab_bufs[l],
+                })
+                .collect();
+            encode_gdn_deferred_prep_f32_batched8(
+                &enc,
+                &ref_lanes,
+                total_rows,
+                conv_dim,
+                cfg.v_heads,
+                cfg.k_heads,
+                dk,
+                &qkv_buf,
+                &a_buf,
+                &b_buf,
+                &conv_w_buf,
+                &a_log_ref_buf,
+                &dt_bias_buf,
+            )
+            .map_err(|e| gpu_err("gdn_fused.ref_prep_lin", e))?;
+            encode_gdn_step_deferred_batched8(
+                &enc,
+                &ref_lanes,
+                total_rows,
+                cfg.v_heads,
+                dv,
+                dk,
+                cfg.k_heads,
+                &ref_delta_buf,
+            )
+            .map_err(|e| gpu_err("gdn_fused.ref_step_lin", e))?;
+            let _ = encode_gdn_norm_sigmoid_to_f16_into(
+                &enc,
+                total_rows,
+                cfg.v_heads,
+                dv,
+                eps,
+                &ref_delta_buf,
+                &z_buf,
+                None,
+                &norm_w_buf,
+                &ref_out_half,
+            )
+            .map_err(|e| gpu_err("gdn_fused.ref_norm_lin", e))?;
+
+            let fused_lanes: Vec<GdnDecodeDeferredLaneArg<'_>> = (0..num_lanes)
+                .map(|l| GdnDecodeDeferredLaneArg {
+                    row_offset: row_offsets[l],
+                    tokens: cfg.tokens[l],
+                    pending_tokens: cfg.pending[l],
+                    cap_rows,
+                    cur_slot: (cfg.cur_slot_init + l) & 1,
+                    cur_conv_slot: (cfg.cur_conv_slot_init + l) & 1,
+                    conv_state_slab: &fused_conv_slabs[l],
+                    recurrent_state: &fused_rec_bufs[l],
+                    pending_slab: &fused_slab_bufs[l],
+                })
+                .collect();
+            let eff_schedule = match cfg.schedule {
+                GdnDecodeWarpSchedule::Sg16
+                    if !device
+                        .max_threads_per_threadgroup(
+                            metal::nn::gated_hc::GDN_DECODE_DEFERRED_F32_BATCHED8_SG16_KERNEL,
+                        )
+                        .is_some_and(|m| m >= 512) =>
+                {
+                    GdnDecodeWarpSchedule::Sg8
+                }
+                other => other,
+            };
+            let _ = encode_gdn_decode_deferred_f32_batched8_into(
+                &enc,
+                &fused_lanes,
+                eff_schedule,
+                total_rows,
+                conv_dim,
+                cfg.v_heads,
+                cfg.k_heads,
+                eps,
+                &qkv_buf,
+                &z_buf,
+                &a_buf,
+                &b_buf,
+                &conv_w_buf,
+                &a_log_fused_buf,
+                &dt_bias_buf,
+                &norm_w_buf,
+                &fused_out_half,
+            )
+            .map_err(|e| gpu_err("gdn_fused.fused_lin", e))?;
+            eff_schedule
+        };
+        enc.finish().map_err(|e| gpu_err("gdn_fused.finish", e))?;
+
+        let eff_tag = match eff_schedule {
+            GdnDecodeWarpSchedule::Sg8 => "sg8",
+            GdnDecodeWarpSchedule::Sg16 => "sg16",
+            GdnDecodeWarpSchedule::Auto => "auto",
+        };
+        let case_label = if eff_schedule == cfg.schedule {
+            cfg.name.to_owned()
+        } else {
+            format!("{}(eff={eff_tag})", cfg.name)
+        };
+
+        // 1. Compare final `half4` output (`RawF16Act`).
+        let ref_out = read_f16_as_f32_vec(&ref_out_half, total_rows * val_dim)?;
+        let mut fused_out = read_f16_as_f32_vec(&fused_out_half, total_rows * val_dim)?;
+        let (ma, mr) = check_parity(
+            &format!("{case_label}:out_half"),
+            &ref_out,
+            &mut fused_out,
+            TOL_ABS,
+            TOL_REL,
+            false,
+        )?;
+        worst_abs = worst_abs.max(ma);
+        worst_rel = worst_rel.max(mr);
+        cases += 1;
+
+        // 2. Compare committed `conv_state` (from `nxt_conv_slot`), committed `recurrent_state`,
+        //    and `nxt_slot` of `pending_slab` (`qkv`, `conv`, `g`, `beta`) for every lane.
+        let slot_floats = cap_rows * (2 * conv_dim + 2 * cfg.v_heads);
+        for l in 0..num_lanes {
+            let nxt_conv_slot = 1 - ((cfg.cur_conv_slot_init + l) & 1);
+            let ref_conv = read_f32_vec(&ref_conv_bufs[l], conv_elems)?;
+            let mut fused_conv_all = read_f32_vec(&fused_conv_slabs[l], 2 * conv_elems)?;
+            let fused_conv =
+                &mut fused_conv_all[nxt_conv_slot * conv_elems..(nxt_conv_slot + 1) * conv_elems];
+            let (ca, cr) = check_parity(
+                &format!("{case_label}:lane{l}:conv_state"),
+                &ref_conv,
+                fused_conv,
+                TOL_ABS,
+                TOL_REL,
+                false,
+            )?;
+            worst_abs = worst_abs.max(ca);
+            worst_rel = worst_rel.max(cr);
+
+            let ref_rec = read_f32_vec(&ref_rec_bufs[l], rec_elems)?;
+            let mut fused_rec = read_f32_vec(&fused_rec_bufs[l], rec_elems)?;
+            let (ra, rr) = check_parity(
+                &format!("{case_label}:lane{l}:recurrent_state"),
+                &ref_rec,
+                &mut fused_rec,
+                TOL_ABS,
+                TOL_REL,
+                false,
+            )?;
+            worst_abs = worst_abs.max(ra);
+            worst_rel = worst_rel.max(rr);
+
+            let nxt_slot = 1 - ((cfg.cur_slot_init + l) & 1);
+            let ref_slab = read_f32_vec(&ref_slab_bufs[l], 2 * slot_floats)?;
+            let mut fused_slab = read_f32_vec(&fused_slab_bufs[l], 2 * slot_floats)?;
+            let base = nxt_slot * slot_floats;
+            let tok = cfg.tokens[l];
+            let qkv_len = tok * conv_dim;
+            let (qa, qr) = check_parity(
+                &format!("{case_label}:lane{l}:nxt_qkv"),
+                &ref_slab[base..base + qkv_len],
+                &mut fused_slab[base..base + qkv_len],
+                TOL_ABS,
+                TOL_REL,
+                false,
+            )?;
+            worst_abs = worst_abs.max(qa);
+            worst_rel = worst_rel.max(qr);
+
+            let c_base = base + cap_rows * conv_dim;
+            let (xa, xr) = check_parity(
+                &format!("{case_label}:lane{l}:nxt_conv"),
+                &ref_slab[c_base..c_base + qkv_len],
+                &mut fused_slab[c_base..c_base + qkv_len],
+                TOL_ABS,
+                TOL_REL,
+                false,
+            )?;
+            worst_abs = worst_abs.max(xa);
+            worst_rel = worst_rel.max(xr);
+
+            let g_base = base + 2 * cap_rows * conv_dim;
+            let b_base = g_base + cap_rows * cfg.v_heads;
+            let g_len = tok * cfg.v_heads;
+            let (ga, gr) = check_parity(
+                &format!("{case_label}:lane{l}:nxt_g"),
+                &ref_slab[g_base..g_base + g_len],
+                &mut fused_slab[g_base..g_base + g_len],
+                TOL_ABS,
+                TOL_REL,
+                false,
+            )?;
+            worst_abs = worst_abs.max(ga);
+            worst_rel = worst_rel.max(gr);
+            let (ba, br) = check_parity(
+                &format!("{case_label}:lane{l}:nxt_beta"),
+                &ref_slab[b_base..b_base + g_len],
+                &mut fused_slab[b_base..b_base + g_len],
+                TOL_ABS,
+                TOL_REL,
+                false,
+            )?;
+            worst_abs = worst_abs.max(ba);
+            worst_rel = worst_rel.max(br);
+            cases += 1;
+        }
+    }
+
+    // Verify `gdn_conv_state_slab_bytes` contract sanity.
+    if gdn_conv_state_slab_bytes(8192) != 2 * 3 * 8192 * 4 {
+        return Err("gdn_conv_state_slab_bytes mismatch".to_owned());
     }
 
     Ok(SuiteOutcome::Passed {

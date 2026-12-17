@@ -38,8 +38,8 @@ use metal::kv_pool::KvFormat;
 use metal::nn::ActivationFormat;
 #[cfg(feature = "device-tests")]
 use qwen4::model::{
-    QsaIndexerFormat, QsaIndexerSnapshotState, Qwen4ChunkedSnapshot, Qwen4Model,
-    Qwen4RuntimeOptions, Qwen4SessionSnapshot, VisionInjection,
+    QsaIndexerFormat, QsaIndexerSnapshotState, Qwen4ChunkedSnapshot, Qwen4InLoopCheckpoint,
+    Qwen4Model, Qwen4RuntimeOptions, Qwen4SessionSnapshot, VisionInjection,
 };
 #[cfg(feature = "device-tests")]
 use qwen4::reference::compare_logits;
@@ -418,7 +418,10 @@ struct SyntheticMlpOverrides {
     shared_expert_intermediate_size: Option<usize>,
     routed_expert_mode: Option<LinearWeightMode>,
     router_and_shared_gate_mode: Option<LinearWeightMode>,
+    shared_expert_gate_mode: Option<LinearWeightMode>,
     separate_hc_bf16_inject: bool,
+    ple_affine_bits: Option<QuantBits>,
+    bf16_trunk_large_geometry: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -570,6 +573,17 @@ fn build_synthetic_checkpoint_inner(
     if let Some(shared_inter) = mlp_overrides.shared_expert_intermediate_size {
         cfg_obj["text_config"]["shared_expert_intermediate_size"] = json!(shared_inter);
     }
+    if mlp_overrides.bf16_trunk_large_geometry {
+        cfg_obj["text_config"]["hidden_size"] = json!(512);
+        cfg_obj["text_config"]["num_attention_heads"] = json!(8);
+        cfg_obj["text_config"]["num_key_value_heads"] = json!(2);
+        cfg_obj["text_config"]["head_dim"] = json!(64);
+        cfg_obj["text_config"]["linear_num_key_heads"] = json!(4);
+        cfg_obj["text_config"]["linear_num_value_heads"] = json!(8);
+        cfg_obj["text_config"]["linear_key_head_dim"] = json!(128);
+        cfg_obj["text_config"]["linear_value_head_dim"] = json!(128);
+        cfg_obj["text_config"]["hc_lowrank"] = json!(128);
+    }
     if !vision_json.is_null() {
         cfg_obj["vision_config"] = vision_json;
     }
@@ -665,9 +679,12 @@ fn build_synthetic_checkpoint_inner(
                 base + 1,
                 0.2,
             );
-            let table_dq = if ple_quantized_q4g64 {
-                let q4_mode = LinearWeightMode::Affine {
-                    bits: QuantBits::Q4,
+            let ple_quant_bits = mlp_overrides
+                .ple_affine_bits
+                .or(ple_quantized_q4g64.then_some(QuantBits::Q4));
+            let table_dq = if let Some(bits) = ple_quant_bits {
+                let ple_mode = LinearWeightMode::Affine {
+                    bits,
                     group_size: 64,
                 };
                 if mlx_one_centered {
@@ -683,7 +700,7 @@ fn build_synthetic_checkpoint_inner(
                             rows,
                             hash_spec.ple_head_dim,
                             slice,
-                            q4_mode,
+                            ple_mode,
                         );
                         flat_dq[start * hash_spec.ple_head_dim
                             ..(start + rows) * hash_spec.ple_head_dim]
@@ -696,7 +713,7 @@ fn build_synthetic_checkpoint_inner(
                         hash_spec.padded_vocab_size,
                         hash_spec.ple_head_dim,
                         &table_raw,
-                        q4_mode,
+                        ple_mode,
                     )
                 }
             } else if mlx_one_centered {
@@ -1109,7 +1126,10 @@ fn build_synthetic_checkpoint_inner(
             &det_vec(h * shared_inter, base + 56, 0.06),
             mode,
         );
-        let shared_expert_gate = match mlp_overrides.router_and_shared_gate_mode {
+        let shared_expert_gate = match mlp_overrides
+            .shared_expert_gate_mode
+            .or(mlp_overrides.router_and_shared_gate_mode)
+        {
             Some(sg_mode) => sb.push_linear(
                 &format!("{mp}.shared_expert_gate"),
                 1,
@@ -2429,6 +2449,28 @@ fn q8g64_fused_decode_and_batched_c2_parity_vs_cpu_reference() {
         false,
     );
 
+    // Read non-planar baseline and Q4 reference weight sizes sequentially before
+    // opening the active model so peak GPU memory never holds three resident models.
+    let q8_base_bytes = Qwen4Model::open(
+        fixture.dir.path(),
+        Qwen4RuntimeOptions::default()
+            .with_kv_format(KvFormat::Fp32)
+            .with_activation_format(ActivationFormat::Fp32)
+            .with_load_vision(false),
+    )
+    .expect("open baseline Q8G64 Qwen4Model")
+    .resident_bytes()
+    .gpu_weight_bytes;
+    let q4_weight_bytes = Qwen4Model::open(
+        q4_fixture.dir.path(),
+        Qwen4RuntimeOptions::default()
+            .with_kv_format(KvFormat::Fp32)
+            .with_activation_format(ActivationFormat::Fp32)
+            .with_load_vision(false),
+    )
+    .expect("open Q4G64 Qwen4Model")
+    .resident_bytes()
+    .gpu_weight_bytes;
     let mut model = Qwen4Model::open(
         fixture.dir.path(),
         Qwen4RuntimeOptions::default()
@@ -2436,24 +2478,25 @@ fn q8g64_fused_decode_and_batched_c2_parity_vs_cpu_reference() {
             .with_load_vision(false),
     )
     .expect("open Q8G64 Qwen4Model");
-    let q4_model = Qwen4Model::open(
-        q4_fixture.dir.path(),
-        Qwen4RuntimeOptions::default()
-            .with_kv_format(KvFormat::Fp32)
-            .with_load_vision(false),
-    )
-    .expect("open Q4G64 Qwen4Model");
 
-    // Verify zero multi-projection weight duplication: Q8G64 packed weights are
-    // 2x Q4G64 packed weights with identical BF16 scales/biases/norms, so total
-    // `gpu_weight_bytes` must be strictly < 2.0 * Q4G64 `gpu_weight_bytes`.
+    // Verify zero multi-projection weight duplication on the raw loaded weights:
+    // Q8G64 packed weights are 2x Q4G64 packed weights with identical BF16
+    // scales/biases/norms, so raw `gpu_weight_bytes` must be strictly < 2.0 * Q4G64.
+    // Under default `Auto` on Apple10+, `model.resident_bytes().gpu_weight_bytes`
+    // additionally includes the repacked GPU-private `PlanarQ8` buffers.
     let q8_weight_bytes = model.resident_bytes().gpu_weight_bytes;
-    let q4_weight_bytes = q4_model.resident_bytes().gpu_weight_bytes;
     assert!(
-        q8_weight_bytes > q4_weight_bytes && q8_weight_bytes < q4_weight_bytes * 2,
-        "Q8G64 gpu_weight_bytes ({q8_weight_bytes}) indicates unexpected duplication vs Q4G64 ({q4_weight_bytes})"
+        q8_base_bytes > q4_weight_bytes && q8_base_bytes < q4_weight_bytes * 2,
+        "Q8G64 base gpu_weight_bytes ({q8_base_bytes}) indicates unexpected duplication vs Q4G64 ({q4_weight_bytes})"
     );
-    drop(q4_model);
+    if model.device().supports_w4a8_mxu() {
+        assert!(
+            q8_weight_bytes >= q8_base_bytes && q8_weight_bytes <= q8_base_bytes * 2,
+            "Q8G64 planar-accounted gpu_weight_bytes ({q8_weight_bytes}) out of expected bounds relative to base ({q8_base_bytes})"
+        );
+    } else {
+        assert_eq!(q8_weight_bytes, q8_base_bytes);
+    }
 
     let vocab = fixture.cpu_model.config.vocab_size;
 
@@ -3577,7 +3620,9 @@ fn q8g64_mlp_quad_r1_and_fused_shared_overlap_parity_vs_cpu() {
             shared_expert_intermediate_size: Some(64),
             routed_expert_mode: Some(q4_mode),
             router_and_shared_gate_mode: Some(q8_mode),
+            shared_expert_gate_mode: None,
             separate_hc_bf16_inject: true,
+            ..SyntheticMlpOverrides::default()
         },
     );
 
@@ -3672,6 +3717,942 @@ fn q8g64_mlp_quad_r1_and_fused_shared_overlap_parity_vs_cpu() {
                 assert!(
                     step_cos >= 0.9995 && step_ok,
                     "Q8G64 MLP r=1 decode step {step} after prefill failed: cos={step_cos}, max_diff={step_diff}, argmax_ok={step_ok}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn tokenizer_parity_ignore_merges_combining_marks_and_pretokenize_regex() {
+    use qwen4::chat::{Qwen4Tokenizer, DEFAULT_QWEN_SPLIT_PATTERN};
+
+    fn encode_b64(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = *chunk.get(1).unwrap_or(&0);
+            let b2 = *chunk.get(2).unwrap_or(&0);
+            out.push(TABLE[(b0 >> 2) as usize] as char);
+            out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(b2 & 0x3F) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    let mut is_direct = [false; 256];
+    for slot in &mut is_direct[33..=126] {
+        *slot = true;
+    }
+    for slot in &mut is_direct[161..=172] {
+        *slot = true;
+    }
+    for slot in &mut is_direct[174..=255] {
+        *slot = true;
+    }
+    let mut byte_to_char = ['\0'; 256];
+    let mut extra = 0u32;
+    for b in 0usize..256 {
+        byte_to_char[b] = if is_direct[b] {
+            char::from_u32(b as u32).unwrap()
+        } else {
+            let c = char::from_u32(256 + extra).unwrap();
+            extra += 1;
+            c
+        };
+    }
+    let to_bpe = |bytes: &[u8]| -> String {
+        bytes
+            .iter()
+            .map(|&b| byte_to_char[usize::from(b)])
+            .collect()
+    };
+
+    let cjk = "网络安全"; // 4 CJK chars, 12 UTF-8 bytes, no 2-piece merge chain.
+    let accent = "e\u{0301}";
+
+    let mut tik_lines = Vec::new();
+    for b in 0u8..=255 {
+        tik_lines.push(format!("{} {b}", encode_b64(&[b])));
+    }
+    tik_lines.push(format!("{} 300", encode_b64(cjk.as_bytes())));
+    tik_lines.push(format!("{} 301", encode_b64(accent.as_bytes())));
+    let tik_dir = TempDir::new("tok_parity_tik");
+    fs::write(tik_dir.path().join("tiktoken.model"), tik_lines.join("\n")).unwrap();
+    fs::write(
+        tik_dir.path().join("tokenizer_config.json"),
+        json!({ "pretokenize_regex": DEFAULT_QWEN_SPLIT_PATTERN }).to_string(),
+    )
+    .unwrap();
+    let tok_tik = Qwen4Tokenizer::open_dir(tik_dir.path()).unwrap();
+
+    let mut vocab = Map::new();
+    for b in 0u8..=255 {
+        vocab.insert(byte_to_char[usize::from(b)].to_string(), json!(b as u32));
+    }
+    vocab.insert(to_bpe(cjk.as_bytes()), json!(300));
+    vocab.insert(to_bpe(accent.as_bytes()), json!(301));
+    let json_dir = TempDir::new("tok_parity_json");
+    fs::write(
+        json_dir.path().join("tokenizer.json"),
+        json!({
+            "version": "1.0",
+            "normalizer": null,
+            "pre_tokenizer": {
+                "type": "Sequence",
+                "pretokenizers": [
+                    {
+                        "type": "Split",
+                        "pattern": { "Regex": DEFAULT_QWEN_SPLIT_PATTERN },
+                        "behavior": "Isolated",
+                        "invert": false
+                    },
+                    {
+                        "type": "ByteLevel",
+                        "add_prefix_space": false,
+                        "trim_offsets": false,
+                        "use_regex": false
+                    }
+                ]
+            },
+            "model": {
+                "type": "BPE",
+                "ignore_merges": true,
+                "vocab": vocab,
+                "merges": []
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let tok_json = Qwen4Tokenizer::open_dir(json_dir.path()).unwrap();
+
+    for sample in [cjk, accent, "网络安全 e\u{0301}"] {
+        let tik_ids = tok_tik.encode(sample).unwrap();
+        let json_ids = tok_json.encode(sample).unwrap();
+        assert_eq!(
+            json_ids, tik_ids,
+            "TokenizerJson(ignore_merges=true) must match Tiktoken bit-for-bit on {sample:?}"
+        );
+    }
+    assert_eq!(tok_tik.encode(cjk).unwrap(), vec![300]);
+    assert_eq!(tok_tik.encode(accent).unwrap(), vec![301]);
+}
+
+#[cfg(feature = "device-tests")]
+#[test]
+fn fused_router_and_quantized_shared_expert_gate_q5_q6_q8_gpu_parity_vs_cpu() {
+    // Reference: Qwen4CpuModel FP32 oracle built from exact dequantized weights.
+    // Tolerance: min row cosine >= 0.9995 and exact argmax parity across Q5/Q6/Q8
+    // `shared_expert_gate` fused with BF16 `router_gate` at load time.
+    let q4_mode = LinearWeightMode::Affine {
+        bits: QuantBits::Q4,
+        group_size: 64,
+    };
+
+    for bits in [QuantBits::Q5, QuantBits::Q6, QuantBits::Q8] {
+        let sg_mode = LinearWeightMode::Affine {
+            bits,
+            group_size: 64,
+        };
+        let tag = format!("fused_shared_gate_q{}", bits.bits());
+        let fixture = build_synthetic_checkpoint_inner(
+            &tag,
+            q4_mode,
+            MoeStorageKind::SwitchMlp,
+            false,
+            false,
+            0,
+            16,
+            false,
+            &[],
+            128,
+            false,
+            SyntheticMlpOverrides {
+                num_experts: Some(128),
+                num_experts_per_tok: Some(4),
+                moe_intermediate_size: Some(64),
+                shared_expert_intermediate_size: Some(64),
+                routed_expert_mode: Some(q4_mode),
+                router_and_shared_gate_mode: None,
+                shared_expert_gate_mode: Some(sg_mode),
+                separate_hc_bf16_inject: false,
+                ..SyntheticMlpOverrides::default()
+            },
+        );
+
+        let mut model = Qwen4Model::open(
+            fixture.dir.path(),
+            Qwen4RuntimeOptions::default()
+                .with_kv_format(KvFormat::Fp32)
+                .with_activation_format(ActivationFormat::Auto)
+                .with_load_vision(false),
+        )
+        .unwrap_or_else(|err| {
+            panic!(
+                "open fused Q{} shared_expert_gate model: {err}",
+                bits.bits()
+            )
+        });
+
+        let vocab = fixture.cpu_model.config.vocab_size;
+
+        for &tokens in &[1usize, 4] {
+            let prompt: Vec<u32> = (0..tokens).map(|i| ((i * 13 + 5) % vocab) as u32).collect();
+            let mut cpu_cache = Qwen4CpuCache::new(&fixture.cpu_model.config).unwrap();
+            let cpu_logits = fixture
+                .cpu_model
+                .forward(&prompt, None, &mut cpu_cache)
+                .unwrap();
+
+            let mut sess = model.create_session(64).unwrap();
+            let instrument = std::sync::Arc::new(metal::attribution::Instrument::new());
+            let setting = metal::attribution::Setting {
+                instrument: instrument.clone(),
+                split: metal::attribution::Split::Off,
+                wait_each: false,
+            };
+            let gpu_logits = metal::attribution::with_setting(setting, || {
+                if tokens == 1 {
+                    model.forward_decode(&mut sess, prompt[0], None).unwrap()
+                } else {
+                    model
+                        .forward_prefill(&mut sess, &prompt, None, None)
+                        .unwrap()
+                }
+            });
+            let forwards = instrument.take_forwards();
+            let mut total_dispatches: std::collections::BTreeMap<String, usize> =
+                std::collections::BTreeMap::new();
+            for fwd in &forwards {
+                for (k, &v) in &fwd.kernel_dispatches {
+                    *total_dispatches.entry(k.clone()).or_insert(0) += v;
+                }
+            }
+            if tokens == 4 {
+                let fused_dispatches = total_dispatches
+                    .get(metal::nn::gated_hc::BF16_ROUTER_SHARED_GATE_F16X_KERNEL)
+                    .copied()
+                    .unwrap_or(0)
+                    + total_dispatches
+                        .get(metal::nn::gated_hc::BF16_ROUTER_SHARED_GATE_F16X_R16_KERNEL)
+                        .copied()
+                        .unwrap_or(0)
+                    + total_dispatches
+                        .get(metal::nn::gated_hc::BF16_ROUTER_SHARED_GATE_MMA_F32_KERNEL)
+                        .copied()
+                        .unwrap_or(0);
+                assert_eq!(
+                    fused_dispatches,
+                    4,
+                    "Q{} shared_expert_gate must fuse with BF16 router_gate and dispatch fused router+shared kernel in all 4 layers: {total_dispatches:?}",
+                    bits.bits()
+                );
+                let prefix = format!("q{}_", bits.bits());
+                let unfused_q_dispatches: usize = total_dispatches
+                    .iter()
+                    .filter(|(k, _)| k.starts_with(&prefix))
+                    .map(|(_, &v)| v)
+                    .sum();
+                assert_eq!(
+                    unfused_q_dispatches,
+                    0,
+                    "Q{} shared_expert_gate must not fall back to unfused {}* dispatch: {total_dispatches:?}",
+                    bits.bits(),
+                    prefix
+                );
+            }
+
+            let cos = min_row_cosine(&cpu_logits, &gpu_logits, vocab);
+            let (max_diff, argmax_ok) = compare_logits(&cpu_logits, &gpu_logits, vocab);
+            assert!(
+                cos >= 0.9995 && argmax_ok,
+                "fused Q{} shared_expert_gate parity failed at tokens={tokens}: cos={cos}, max_diff={max_diff}, argmax_ok={argmax_ok}",
+                bits.bits()
+            );
+        }
+    }
+}
+
+#[cfg(feature = "device-tests")]
+#[test]
+fn speculative_1sync_q5g64_and_q8g64_ple_matches_2sync_and_plain_decode_greedy_parity() {
+    // Reference: 2-sync speculative verify and sequential plain decode on identical sessions.
+    // Tolerance: 1-sync vs 2-sync max_diff <= 1e-4, 1-sync vs plain decode cos >= 0.9995,
+    // and 100.0% exact greedy argmax parity across Q5G64 and Q8G64 PLE tables.
+    use metal::nn::encode_gdn_copy_f32;
+    use qwen4::model::{Qwen4Spec1SyncLane, Qwen4SpecLaneInput};
+
+    let argmax = |row: &[f32]| -> usize {
+        row.iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map(|(idx, _)| idx)
+            .unwrap()
+    };
+
+    for ple_bits in [QuantBits::Q5, QuantBits::Q8] {
+        let tag = format!("spec_1sync_ple_q{}", ple_bits.bits());
+        let fixture = build_synthetic_checkpoint_inner(
+            &tag,
+            LinearWeightMode::Affine {
+                bits: ple_bits,
+                group_size: 64,
+            },
+            MoeStorageKind::SwitchMlp,
+            false,
+            false,
+            0,
+            64,
+            true,
+            &[2],
+            512,
+            false,
+            SyntheticMlpOverrides {
+                ple_affine_bits: Some(ple_bits),
+                ..SyntheticMlpOverrides::default()
+            },
+        );
+
+        let mut model = Qwen4Model::open_with_kernels(
+            fixture.dir.path(),
+            Qwen4RuntimeOptions::default().with_load_vision(false),
+            &["gdn_copy_f32"],
+        )
+        .unwrap_or_else(|e| panic!("open Qwen4Model with Q{}G64 PLE: {e}", ple_bits.bits()));
+        assert!(model.host_step_enabled());
+        assert!(
+            model.can_use_1sync_ple_gpu_gather(),
+            "uniform Q{}G64 PLE fixture must enable 1-sync GPU gather",
+            ple_bits.bits()
+        );
+
+        let vocab = model.text_config().vocab_size;
+        let stride = 16usize;
+
+        for lane_count in [1usize, 2] {
+            let mut sess_1sync: Vec<_> = (0..lane_count)
+                .map(|_| model.create_session(64).unwrap())
+                .collect();
+            let mut sess_2sync: Vec<_> = (0..lane_count)
+                .map(|_| model.create_session(64).unwrap())
+                .collect();
+            let mut sess_ref: Vec<_> = (0..lane_count)
+                .map(|_| model.create_session(64).unwrap())
+                .collect();
+
+            for l in 0..lane_count {
+                let prompt = [
+                    (3 + l * 7) as u32,
+                    (11 + l * 5) as u32,
+                    (19 + l * 3) as u32,
+                    (27 + l * 2) as u32,
+                ];
+                model
+                    .forward_prefill(&mut sess_1sync[l], &prompt, None, None)
+                    .unwrap();
+                model
+                    .forward_prefill(&mut sess_2sync[l], &prompt, None, None)
+                    .unwrap();
+                model
+                    .forward_prefill(&mut sess_ref[l], &prompt, None, None)
+                    .unwrap();
+            }
+
+            let rounds: [Vec<(&[u32], usize)>; 3] = [
+                vec![(&[5, 9, 13, 17][..], 4), (&[6, 15, 22, 29][..], 2)],
+                vec![(&[17, 5, 9, 13][..], 2), (&[15, 31, 33, 35][..], 4)],
+                vec![(&[9, 55, 60, 65][..], 4), (&[35, 70, 75, 80][..], 1)],
+            ];
+
+            let mut gpu_tokens = model.device().buffer(lane_count * stride * 4).unwrap();
+            let captured_logits = model.device().buffer(lane_count * 4 * vocab * 4).unwrap();
+
+            for (round_idx, round_all) in rounds.iter().enumerate() {
+                let round = &round_all[..lane_count];
+                let total_rows: usize = round.iter().map(|(toks, _)| toks.len()).sum();
+
+                let mut strided = vec![0u32; lane_count * stride];
+                for (l, &(toks, _)) in round.iter().enumerate() {
+                    strided[l * stride..l * stride + toks.len()].copy_from_slice(toks);
+                }
+                let strided_bytes: Vec<u8> = strided.iter().flat_map(|t| t.to_le_bytes()).collect();
+                gpu_tokens.write_range(0, &strided_bytes).unwrap();
+
+                {
+                    let mut sync_lanes: Vec<Qwen4Spec1SyncLane<'_>> = sess_1sync
+                        .iter_mut()
+                        .enumerate()
+                        .map(|(l, session)| Qwen4Spec1SyncLane {
+                            session,
+                            token_offset: l * stride,
+                            width: round[l].0.len(),
+                        })
+                        .collect();
+                    model
+                        .forward_speculative_lanes_1sync_tree_with(
+                            &mut sync_lanes,
+                            &gpu_tokens,
+                            None,
+                            |_model, _enc| Ok(()),
+                            |enc, logits_buf| {
+                                encode_gdn_copy_f32(
+                                    enc,
+                                    logits_buf,
+                                    &captured_logits,
+                                    total_rows * vocab,
+                                )
+                            },
+                        )
+                        .expect("1-sync tree speculative forward");
+                }
+                let logits_1sync = captured_logits.read_f32().unwrap();
+
+                let logits_2sync = {
+                    let mut inputs: Vec<Qwen4SpecLaneInput<'_>> = sess_2sync
+                        .iter_mut()
+                        .enumerate()
+                        .map(|(l, session)| Qwen4SpecLaneInput {
+                            session,
+                            token_ids: round[l].0,
+                            positions: None,
+                            tree: None,
+                        })
+                        .collect();
+                    model.forward_speculative_lanes(&mut inputs).unwrap()
+                };
+
+                for (l, &(toks, keep)) in round.iter().enumerate() {
+                    model
+                        .finish_speculative_lane_with_tokens(&mut sess_1sync[l], &toks[..keep])
+                        .unwrap();
+                    model
+                        .finish_speculative_lane(&mut sess_2sync[l], keep)
+                        .unwrap();
+                }
+
+                let mut row_off = 0usize;
+                for (l, &(toks, keep)) in round.iter().enumerate() {
+                    for (r, &tok) in toks[..keep].iter().enumerate() {
+                        let ref_row = model.forward_decode(&mut sess_ref[l], tok, None).unwrap();
+                        let row_1 = &logits_1sync[(row_off + r) * vocab..(row_off + r + 1) * vocab];
+                        let row_2 = &logits_2sync[(row_off + r) * vocab..(row_off + r + 1) * vocab];
+                        let max_diff_12 = row_1
+                            .iter()
+                            .zip(row_2.iter())
+                            .map(|(a, b)| (a - b).abs())
+                            .fold(0.0f32, f32::max);
+                        let cos_ref = min_row_cosine(&ref_row, row_1, vocab);
+                        assert!(
+                            max_diff_12 <= 1e-4,
+                            "Q{}G64 c={lane_count} round {round_idx} lane {l} row {r}: 1-sync vs 2-sync max_diff={max_diff_12}",
+                            ple_bits.bits()
+                        );
+                        assert!(
+                            cos_ref >= 0.9995,
+                            "Q{}G64 c={lane_count} round {round_idx} lane {l} row {r}: 1-sync vs decode cos={cos_ref}",
+                            ple_bits.bits()
+                        );
+                        assert_eq!(
+                            argmax(row_1),
+                            argmax(row_2),
+                            "Q{}G64 greedy argmax mismatch vs 2-sync at round {round_idx} lane {l} row {r}",
+                            ple_bits.bits()
+                        );
+                        assert_eq!(
+                            argmax(row_1),
+                            argmax(&ref_row),
+                            "Q{}G64 greedy argmax mismatch vs plain decode at round {round_idx} lane {l} row {r}",
+                            ple_bits.bits()
+                        );
+                    }
+                    row_off += toks.len();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "device-tests")]
+#[test]
+fn bf16_trunk_and_q4g64_routed_experts_m1_and_m8_gpu_parity_vs_cpu() {
+    // Reference: Qwen4CpuModel FP32 oracle built from exact dequantized weights in the
+    // `4bit-dynamic-trunk` weight layout (BF16 GDN/QSA/MoE-shared/PLE-key-value trunk +
+    // Q4G64 routed experts + Q4G64 PLE table).
+    // Tolerance: min row cosine >= 0.9995 and 100.0% exact greedy argmax parity at M=1 and M=8.
+    let q4_mode = LinearWeightMode::Affine {
+        bits: QuantBits::Q4,
+        group_size: 64,
+    };
+    let fixture = build_synthetic_checkpoint_inner(
+        "bf16_trunk_q4_routed",
+        LinearWeightMode::Bf16,
+        MoeStorageKind::SwitchMlp,
+        false,
+        false,
+        0,
+        64,
+        true,
+        &[2],
+        512,
+        false,
+        SyntheticMlpOverrides {
+            num_experts: Some(128),
+            num_experts_per_tok: Some(4),
+            moe_intermediate_size: Some(128),
+            shared_expert_intermediate_size: Some(128),
+            routed_expert_mode: Some(q4_mode),
+            router_and_shared_gate_mode: None,
+            shared_expert_gate_mode: None,
+            separate_hc_bf16_inject: false,
+            ple_affine_bits: Some(QuantBits::Q4),
+            bf16_trunk_large_geometry: true,
+        },
+    );
+
+    let mut model = Qwen4Model::open(
+        fixture.dir.path(),
+        Qwen4RuntimeOptions::default()
+            .with_kv_format(KvFormat::Fp32)
+            .with_activation_format(ActivationFormat::Auto)
+            .with_load_vision(false),
+    )
+    .expect("open BF16-trunk + Q4G64-routed Qwen4Model");
+    assert!(model.can_use_1sync_ple_gpu_gather());
+
+    let vocab = fixture.cpu_model.config.vocab_size;
+    let is_tensor_ops =
+        metal::nn::HardwareTier::from_device(model.device()) == metal::nn::HardwareTier::TensorOps;
+
+    for &tokens in &[1usize, 8] {
+        let prompt: Vec<u32> = (0..tokens).map(|i| ((i * 11 + 3) % vocab) as u32).collect();
+        let mut cpu_cache = Qwen4CpuCache::new(&fixture.cpu_model.config).unwrap();
+        let cpu_logits = fixture
+            .cpu_model
+            .forward(&prompt, None, &mut cpu_cache)
+            .unwrap();
+
+        let mut sess = model.create_session(64).unwrap();
+        let instrument = std::sync::Arc::new(metal::attribution::Instrument::new());
+        let setting = metal::attribution::Setting {
+            instrument: instrument.clone(),
+            split: metal::attribution::Split::Off,
+            wait_each: false,
+        };
+        let gpu_logits = metal::attribution::with_setting(setting, || {
+            if tokens == 1 {
+                model.forward_decode(&mut sess, prompt[0], None).unwrap()
+            } else {
+                model
+                    .forward_prefill(&mut sess, &prompt, None, None)
+                    .unwrap()
+            }
+        });
+
+        let forwards = instrument.take_forwards();
+        let mut dispatches: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for fwd in &forwards {
+            for (k, &v) in &fwd.kernel_dispatches {
+                *dispatches.entry(k.clone()).or_insert(0) += v;
+            }
+        }
+        if tokens == 1 {
+            if is_tensor_ops {
+                assert!(
+                    dispatches
+                        .get(metal::nn::quant_tensor::BF16_PLANAR_SIBLING_GEMV_R1_F32_KERNEL)
+                        .copied()
+                        .unwrap_or(0)
+                        >= 9,
+                    "M=1 Apple10 PlanarBf16 trunk (GDN qkv|z|a|b, QSA q|k|v|ik, MoE shared gate|up, PLE key|value) must fuse via bf16_planar_sibling_gemv_r1_f32: {dispatches:?}"
+                );
+                assert!(
+                    dispatches
+                        .get(metal::nn::quant_tensor::BF16_PLANAR_GEMV_R1_F32_KERNEL)
+                        .copied()
+                        .unwrap_or(0)
+                        >= 8,
+                    "M=1 Apple10 PlanarBf16 single projections (GDN out_proj, QSA o_proj, MoE shared_down_proj) must dispatch bf16_planar_gemv_r1_f32: {dispatches:?}"
+                );
+            } else {
+                assert!(
+                    dispatches
+                        .get(metal::nn::BF16_ROW_QUAD_KERNEL)
+                        .copied()
+                        .unwrap_or(0)
+                        >= 4,
+                    "M=1 BF16 trunk must fuse sibling quads via bf16_matmul_row_quad: {dispatches:?}"
+                );
+                assert!(
+                    dispatches
+                        .get(metal::nn::BF16_ROW_PAIR_KERNEL)
+                        .copied()
+                        .unwrap_or(0)
+                        >= 1,
+                    "M=1 BF16 PLE must fuse key/value pair via bf16_matmul_row_pair: {dispatches:?}"
+                );
+            }
+        } else if is_tensor_ops {
+            let planar_single = dispatches
+                .get(metal::nn::quant_tensor::BF16_PLANAR_MATMUL_TENSOR_F16A_SK8_R8_KERNEL)
+                .copied()
+                .unwrap_or(0)
+                + dispatches
+                    .get(metal::nn::quant_tensor::BF16_PLANAR_MATMUL_TENSOR_F16A_SK4_R8_KERNEL)
+                    .copied()
+                    .unwrap_or(0);
+            assert!(
+                planar_single >= 8,
+                "M=8 Apple10 BF16 trunk (GDN out_proj, QSA o_proj, MoE shared_down_proj) must dispatch bf16_planar_matmul_tensor_f16a_sk{{4,8}}_r8: {dispatches:?}"
+            );
+            assert!(
+                dispatches
+                    .get(
+                        metal::nn::quant_tensor::BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R8_KERNEL,
+                    )
+                    .copied()
+                    .unwrap_or(0)
+                    >= 1,
+                "M=8 Apple10 BF16 QSA q/k/v/idx_k must dispatch bf16_planar_sibling_matmul_tensor_f16a_sk4_r8: {dispatches:?}"
+            );
+            assert_eq!(
+                dispatches
+                    .get(metal::nn::GDN_NORM_SIGMOID_TO_F16_KERNEL)
+                    .copied()
+                    .unwrap_or(0),
+                3,
+                "M=8 Apple10 BF16 GDN out_proj must use gdn_norm_sigmoid_to_f16 in all 3 GDN layers: {dispatches:?}"
+            );
+            assert_eq!(
+                dispatches
+                    .get(metal::nn::MUL_SIGMOID_TO_F16_KERNEL)
+                    .copied()
+                    .unwrap_or(0),
+                1,
+                "M=8 Apple10 BF16 QSA o_proj must use mul_sigmoid_to_f16: {dispatches:?}"
+            );
+            assert_eq!(
+                dispatches
+                    .get(
+                        metal::nn::quant_tensor::BF16_PLANAR_GATE_UP_SWIGLU_GATED_TENSOR_F16A_SK8_M16_TO_F16_KERNEL,
+                    )
+                    .copied()
+                    .unwrap_or(0),
+                4,
+                "M=8 Apple10 BF16 MoE must dispatch planar fused_bf16_shared_overlap in all 4 layers: {dispatches:?}"
+            );
+        }
+
+        let cos = min_row_cosine(&cpu_logits, &gpu_logits, vocab);
+        let (max_diff, argmax_ok) = compare_logits(&cpu_logits, &gpu_logits, vocab);
+        assert!(
+            cos >= 0.9995 && argmax_ok,
+            "BF16-trunk + Q4G64-routed parity failed at M={tokens}: cos={cos}, max_diff={max_diff}, argmax_ok={argmax_ok}"
+        );
+    }
+}
+
+#[cfg(feature = "device-tests")]
+#[test]
+fn zero_split_multi_checkpoint_prefill_matches_split_passes_and_cpu() {
+    // Reference: 3 separate split GPU prefill passes (`[0..64)`, `[64..96)`, `[96..115)`)
+    // AND exact FP32 `Qwen4CpuModel` oracle across both `KvFormat::{Bf16, Int8}` and
+    // both `Exact` FP32 and block-32 `Int8` GDN state capture.
+    // Tolerance:
+    //   - Unsplit vs split GPU logits & continuation logits: cosine >= 0.9999, exact argmax.
+    //   - Unsplit vs CPU oracle: cosine >= 0.995, exact argmax.
+    //   - Captured PLE conv_state / token_context, GDN conv_state, and QSA tail KV/indexer:
+    //     unsplit vs split max abs diff <= 5e-4 (and exact PLE token_context).
+    let fixture = build_synthetic_checkpoint(
+        "zero_split_multi_ckpt",
+        LinearWeightMode::Bf16,
+        MoeStorageKind::SwitchMlp,
+        false,
+        false,
+    );
+    let vocab = fixture.cpu_model.config.vocab_size;
+    let prompt_len = 115usize;
+    let cont_len = 4usize;
+    let all_tokens: Vec<u32> = (0..(prompt_len + cont_len))
+        .map(|i| ((i * 17 + 5) % vocab) as u32)
+        .collect();
+    let prompt = &all_tokens[..prompt_len];
+    let ckpt_depths = [64usize, 96, 115];
+
+    // Precompute exact CPU reference logits at each checkpoint depth + 4-token continuations.
+    let mut cpu_ckpt_logits: Vec<Vec<f32>> = Vec::new();
+    let mut cpu_cont_logits: Vec<Vec<f32>> = Vec::new();
+    let mut cpu_cache = Qwen4CpuCache::new(&fixture.cpu_model.config).unwrap();
+    let mut prev = 0usize;
+    for &d in &ckpt_depths {
+        let seg_logits = fixture
+            .cpu_model
+            .forward(&prompt[prev..d], None, &mut cpu_cache)
+            .unwrap();
+        let last_start = (d - prev - 1) * vocab;
+        cpu_ckpt_logits.push(seg_logits[last_start..last_start + vocab].to_vec());
+
+        // Branch a continuation copy from this depth `d` on CPU.
+        let mut branch_cache = cpu_cache.clone();
+        let cont = fixture
+            .cpu_model
+            .forward(&all_tokens[d..d + cont_len], None, &mut branch_cache)
+            .unwrap();
+        let cont_last = (cont_len - 1) * vocab;
+        cpu_cont_logits.push(cont[cont_last..cont_last + vocab].to_vec());
+        prev = d;
+    }
+
+    for &kv_format in &[KvFormat::Bf16, KvFormat::Int8] {
+        let mut model = Qwen4Model::open(
+            fixture.dir.path(),
+            Qwen4RuntimeOptions::default()
+                .with_kv_format(kv_format)
+                .with_activation_format(ActivationFormat::Auto)
+                .with_load_vision(false),
+        )
+        .expect("open Qwen4Model for zero-split multi-checkpoint parity");
+
+        for &gdn_i8 in &[false, true] {
+            // Negative control: invalid checkpoint ordering / out-of-range row_end must be rejected.
+            {
+                let mut neg_sess = model.create_session(256).unwrap();
+                let cap_a = model
+                    .allocate_gpu_state_capture_with_gdn_i8(gdn_i8)
+                    .unwrap();
+                let cap_b = model
+                    .allocate_gpu_state_capture_with_gdn_i8(gdn_i8)
+                    .unwrap();
+                let bad_order = [
+                    Qwen4InLoopCheckpoint {
+                        row_end: 96,
+                        capture: &cap_a,
+                    },
+                    Qwen4InLoopCheckpoint {
+                        row_end: 64,
+                        capture: &cap_b,
+                    },
+                ];
+                assert!(
+                    model
+                        .forward_prefill_with_checkpoints_graph(
+                            &mut neg_sess,
+                            prompt,
+                            None,
+                            None,
+                            false,
+                            &bad_order,
+                            |_| Ok(()),
+                        )
+                        .is_err(),
+                    "non-ascending row_end checkpoints must fail"
+                );
+                let bad_oob = [Qwen4InLoopCheckpoint {
+                    row_end: prompt_len + 1,
+                    capture: &cap_a,
+                }];
+                assert!(
+                    model
+                        .forward_prefill_with_checkpoints_graph(
+                            &mut neg_sess,
+                            prompt,
+                            None,
+                            None,
+                            false,
+                            &bad_oob,
+                            |_| Ok(()),
+                        )
+                        .is_err(),
+                    "row_end > input_ids.len() must fail"
+                );
+            }
+
+            // 1. Reference: 3 separate split passes (`[0..64)`, `[64..96)`, `[96..115)`),
+            //    capturing a checkpoint at each boundary and measuring continuation logits.
+            let mut split_sess = model.create_session(256).unwrap();
+            let mut split_caps: Vec<_> = (0..ckpt_depths.len())
+                .map(|_| {
+                    model
+                        .allocate_gpu_state_capture_with_gdn_i8(gdn_i8)
+                        .unwrap()
+                })
+                .collect();
+            let mut split_snaps = Vec::with_capacity(ckpt_depths.len());
+            let mut split_cont_logits = Vec::with_capacity(ckpt_depths.len());
+            let mut split_final_logits = Vec::new();
+            let mut split_prev = 0usize;
+            for (idx, &d) in ckpt_depths.iter().enumerate() {
+                split_caps[idx]
+                    .prepare_qsa_capture(model.device(), &split_sess, 0, d)
+                    .unwrap();
+                let logits_opt = model
+                    .forward_prefill_with_graph(
+                        &mut split_sess,
+                        &prompt[split_prev..d],
+                        None,
+                        None,
+                        idx + 1 == ckpt_depths.len(),
+                        Some(&split_caps[idx]),
+                        |_| Ok(()),
+                    )
+                    .unwrap();
+                if let Some(l) = logits_opt {
+                    split_final_logits = l;
+                }
+                let meta = split_sess
+                    .capture_gpu_host_meta(Vec::new(), Vec::new())
+                    .unwrap();
+                let (snap, i8_opt) = split_caps[idx].materialize_chunked(&meta).unwrap();
+
+                // Restore into a clean session and run 4-token continuation.
+                let mut cont_sess = model.create_session(256).unwrap();
+                if let Some(ref i8_entries) = i8_opt {
+                    cont_sess
+                        .restore_chunked_i8_gdn(&snap, i8_entries, None)
+                        .unwrap();
+                } else {
+                    cont_sess.restore_chunked(&snap, None).unwrap();
+                }
+                let cont_logits = model
+                    .forward_prefill_last(&mut cont_sess, &all_tokens[d..d + cont_len], None, None)
+                    .unwrap();
+                split_snaps.push((snap, i8_opt));
+                split_cont_logits.push(cont_logits);
+                split_prev = d;
+            }
+
+            // 2. Zero-split single pass (`[0..115)`) capturing all 3 checkpoints `[64, 96, 115]` in-loop.
+            let mut unsplit_sess = model.create_session(256).unwrap();
+            let mut unsplit_caps: Vec<_> = (0..ckpt_depths.len())
+                .map(|_| {
+                    model
+                        .allocate_gpu_state_capture_with_gdn_i8(gdn_i8)
+                        .unwrap()
+                })
+                .collect();
+            for (idx, &d) in ckpt_depths.iter().enumerate() {
+                unsplit_caps[idx]
+                    .prepare_qsa_capture(model.device(), &unsplit_sess, 0, d)
+                    .unwrap();
+            }
+            let in_loop_ckpts: Vec<Qwen4InLoopCheckpoint<'_>> = ckpt_depths
+                .iter()
+                .enumerate()
+                .map(|(idx, &d)| Qwen4InLoopCheckpoint {
+                    row_end: d,
+                    capture: &unsplit_caps[idx],
+                })
+                .collect();
+            let unsplit_final_logits = model
+                .forward_prefill_with_checkpoints_graph(
+                    &mut unsplit_sess,
+                    prompt,
+                    None,
+                    None,
+                    true,
+                    &in_loop_ckpts,
+                    |_| Ok(()),
+                )
+                .unwrap()
+                .expect("compute_last_logits = true");
+
+            // Check final logits at token 114 vs split GPU AND CPU oracle.
+            let cos_final_split = min_row_cosine(&split_final_logits, &unsplit_final_logits, vocab);
+            let (diff_final_split, argmax_final_split) =
+                compare_logits(&split_final_logits, &unsplit_final_logits, vocab);
+            assert!(
+                cos_final_split >= 0.9999 && argmax_final_split,
+                "zero-split final logits vs 3-split failed (kv={}, gdn_i8={gdn_i8}): cos={cos_final_split}, max_diff={diff_final_split}",
+                kv_format.as_str()
+            );
+            let cos_final_cpu = min_row_cosine(
+                cpu_ckpt_logits.last().unwrap(),
+                &unsplit_final_logits,
+                vocab,
+            );
+            let (_, argmax_final_cpu) = compare_logits(
+                cpu_ckpt_logits.last().unwrap(),
+                &unsplit_final_logits,
+                vocab,
+            );
+            assert!(
+                cos_final_cpu >= 0.995 && argmax_final_cpu,
+                "zero-split final logits vs CPU failed (kv={}, gdn_i8={gdn_i8}): cos={cos_final_cpu}",
+                kv_format.as_str()
+            );
+
+            // Check every materialized interior & terminal checkpoint `[64, 96, 115]`.
+            for (idx, &d) in ckpt_depths.iter().enumerate() {
+                let meta = unsplit_sess
+                    .capture_gpu_host_meta_at(d, prompt, Vec::new(), Vec::new())
+                    .unwrap();
+                let (u_snap, u_i8_opt) = unsplit_caps[idx].materialize_chunked(&meta).unwrap();
+                let (ref s_snap, _) = split_snaps[idx];
+
+                assert_eq!(u_snap.seq_len, d);
+                assert_eq!(u_snap.positions, s_snap.positions);
+                assert_eq!(u_snap.ple_layers.len(), s_snap.ple_layers.len());
+                for (up, sp) in u_snap.ple_layers.iter().zip(&s_snap.ple_layers) {
+                    assert_eq!(up.layer_idx, sp.layer_idx);
+                    assert_eq!(
+                        up.state.token_context, sp.state.token_context,
+                        "PLE token_context mismatch at depth {d}"
+                    );
+                    let ple_diff = up
+                        .state
+                        .conv_state
+                        .iter()
+                        .zip(&sp.state.conv_state)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        ple_diff <= 5e-4,
+                        "PLE conv_state diff={ple_diff} at depth {d} (kv={}, gdn_i8={gdn_i8})",
+                        kv_format.as_str()
+                    );
+                }
+
+                // Restore unsplit checkpoint into a clean session and run 4-token continuation.
+                let mut cont_sess = model.create_session(256).unwrap();
+                if let Some(ref i8_entries) = u_i8_opt {
+                    cont_sess
+                        .restore_chunked_i8_gdn(&u_snap, i8_entries, None)
+                        .unwrap();
+                } else {
+                    cont_sess.restore_chunked(&u_snap, None).unwrap();
+                }
+                let u_cont_logits = model
+                    .forward_prefill_last(&mut cont_sess, &all_tokens[d..d + cont_len], None, None)
+                    .unwrap();
+
+                let cos_cont_split = min_row_cosine(&split_cont_logits[idx], &u_cont_logits, vocab);
+                let (diff_cont_split, argmax_cont_split) =
+                    compare_logits(&split_cont_logits[idx], &u_cont_logits, vocab);
+                assert!(
+                    cos_cont_split >= 0.9999 && argmax_cont_split,
+                    "zero-split ckpt depth {d} continuation vs split failed (kv={}, gdn_i8={gdn_i8}): cos={cos_cont_split}, max_diff={diff_cont_split}",
+                    kv_format.as_str()
+                );
+
+                let cos_cont_cpu = min_row_cosine(&cpu_cont_logits[idx], &u_cont_logits, vocab);
+                let (_, argmax_cont_cpu) =
+                    compare_logits(&cpu_cont_logits[idx], &u_cont_logits, vocab);
+                assert!(
+                    cos_cont_cpu >= 0.995 && argmax_cont_cpu,
+                    "zero-split ckpt depth {d} continuation vs CPU failed (kv={}, gdn_i8={gdn_i8}): cos={cos_cont_cpu}",
+                    kv_format.as_str()
                 );
             }
         }

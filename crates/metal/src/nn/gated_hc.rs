@@ -89,6 +89,7 @@ pub const GDN_NORM_SIGMOID_KERNEL: &str = "gdn_norm_sigmoid_f32";
 pub const GDN_NORM_SIGMOID_TO_F16_KERNEL: &str = "gdn_norm_sigmoid_to_f16";
 pub const BF16_ROUTER_SHARED_GATE_F16X_KERNEL: &str = "bf16_router_shared_gate_f16x_f32";
 pub const BF16_ROUTER_SHARED_GATE_F16X_R16_KERNEL: &str = "bf16_router_shared_gate_f16x_r16_f32";
+pub const BF16_ROUTER_SHARED_GATE_MMA_F32_KERNEL: &str = "bf16_router_shared_gate_mma_f32";
 pub const QSA_MULTIROW_PREP_BF16_BATCHED4_KERNEL: &str = "qsa_multirow_prep_bf16_batched4_f32";
 pub const QSA_MULTIROW_PREP_INT8_BATCHED4_KERNEL: &str = "qsa_multirow_prep_int8_batched4_f32";
 pub const QSA_COMPACT_TREE_KV_KERNEL: &str = "qsa_compact_tree_kv";
@@ -101,8 +102,17 @@ pub const GDN_DEFERRED_PREP_TREE_BF16_KERNEL: &str = "gdn_deferred_prep_tree_bf1
 pub const GDN_DEFERRED_PREP_TREE_F32_BATCHED8_KERNEL: &str = "gdn_deferred_prep_tree_f32_batched8";
 pub const GDN_STEP_DEFERRED_BATCHED8_KERNEL: &str = "gdn_step_deferred_batched8_f32";
 pub const GDN_STEP_TREE_WY_DEFERRED_BATCHED8_KERNEL: &str = "gdn_step_tree_wy_deferred_batched8";
+pub const GDN_DECODE_DEFERRED_F32_BATCHED8_SG8_KERNEL: &str =
+    "gdn_decode_deferred_f32_batched8_sg8";
+pub const GDN_DECODE_DEFERRED_F32_BATCHED8_SG16_KERNEL: &str =
+    "gdn_decode_deferred_f32_batched8_sg16";
+pub const GDN_DECODE_TREE_WY_DEFERRED_F32_BATCHED8_SG8_KERNEL: &str =
+    "gdn_decode_tree_wy_deferred_f32_batched8_sg8";
+pub const GDN_DECODE_TREE_WY_DEFERRED_F32_BATCHED8_SG16_KERNEL: &str =
+    "gdn_decode_tree_wy_deferred_f32_batched8_sg16";
 pub const NGRAM_HASH_SPLITMIX64_U32_KERNEL: &str = "ngram_hash_splitmix64_u32";
 pub const ROW_CACHE_GATHER_Q4G64_F32_KERNEL: &str = "row_cache_gather_q4g64_f32";
+pub const ROW_CACHE_GATHER_AFFINE_G64_F32_KERNEL: &str = "row_cache_gather_affine_g64_f32";
 pub const TREE_VERIFY_PREP_GPU_KERNEL: &str = "tree_verify_prep_gpu";
 
 /// Maximum n-gram window size supported by [`NGRAM_HASH_SPLITMIX64_U32_KERNEL`].
@@ -233,6 +243,7 @@ pub const GATED_HC_KERNELS: &[&str] = &[
     GDN_NORM_SIGMOID_TO_F16_KERNEL,
     BF16_ROUTER_SHARED_GATE_F16X_KERNEL,
     BF16_ROUTER_SHARED_GATE_F16X_R16_KERNEL,
+    BF16_ROUTER_SHARED_GATE_MMA_F32_KERNEL,
     QSA_MULTIROW_PREP_BF16_BATCHED4_KERNEL,
     QSA_MULTIROW_PREP_INT8_BATCHED4_KERNEL,
     QSA_COMPACT_TREE_KV_KERNEL,
@@ -245,8 +256,13 @@ pub const GATED_HC_KERNELS: &[&str] = &[
     GDN_DEFERRED_PREP_TREE_F32_BATCHED8_KERNEL,
     GDN_STEP_DEFERRED_BATCHED8_KERNEL,
     GDN_STEP_TREE_WY_DEFERRED_BATCHED8_KERNEL,
+    GDN_DECODE_DEFERRED_F32_BATCHED8_SG8_KERNEL,
+    GDN_DECODE_DEFERRED_F32_BATCHED8_SG16_KERNEL,
+    GDN_DECODE_TREE_WY_DEFERRED_F32_BATCHED8_SG8_KERNEL,
+    GDN_DECODE_TREE_WY_DEFERRED_F32_BATCHED8_SG16_KERNEL,
     NGRAM_HASH_SPLITMIX64_U32_KERNEL,
     ROW_CACHE_GATHER_Q4G64_F32_KERNEL,
+    ROW_CACHE_GATHER_AFFINE_G64_F32_KERNEL,
     TREE_VERIFY_PREP_GPU_KERNEL,
 ];
 
@@ -4580,10 +4596,8 @@ pub fn encode_hc_inject_scale_add_rmsnorm_f16_g64_into(
     Ok(dst)
 }
 
-/// Like [`encode_hc_inject_scale_add_rmsnorm_f16_g64`], writing contiguous row-major
-/// raw FP16 (`half4`) into `norm_half` for non-MXU TensorOps consumers.
 #[allow(clippy::too_many_arguments)]
-pub fn encode_hc_inject_scale_add_rmsnorm_f16(
+fn encode_hc_inject_scale_add_rmsnorm_f16_inner(
     encoder: &Encoder<'_>,
     shape: HcInjectRmsNormShape,
     hyper_in: &Buffer,
@@ -4593,6 +4607,7 @@ pub fn encode_hc_inject_scale_add_rmsnorm_f16(
     hyper_out: &Buffer,
     norm_out: &Buffer,
     norm_half: &Buffer,
+    write_norm_f32: bool,
 ) -> Result<(), GpuError> {
     if !shape.hidden_size.is_multiple_of(64) || shape.hidden_size > 2048 {
         return Err(GpuError::Encode(
@@ -4636,18 +4651,22 @@ pub fn encode_hc_inject_scale_add_rmsnorm_f16(
         stream_bytes,
         "hc_inject_rmsnorm_raw_f16.hyper_out",
     )?;
-    check_min_bytes(norm_out, stream_bytes, "hc_inject_rmsnorm_raw_f16.norm_out")?;
+    if write_norm_f32 {
+        check_min_bytes(norm_out, stream_bytes, "hc_inject_rmsnorm_raw_f16.norm_out")?;
+    }
     check_min_bytes(
         norm_half,
         shape.tokens * total_cols * size_of::<u16>(),
         "hc_inject_rmsnorm_raw_f16.norm_half",
     )?;
 
+    let storage_rows_word =
+        (shape.tokens as u32) | if write_norm_f32 { 0u32 } else { 0x8000_0000u32 };
     let mut params = [0u8; 20];
     params[0..4].copy_from_slice(&(shape.tokens as u32).to_le_bytes());
     params[4..8].copy_from_slice(&(shape.num_streams as u32).to_le_bytes());
     params[8..12].copy_from_slice(&(shape.hidden_size as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&(shape.tokens as u32).to_le_bytes());
+    params[12..16].copy_from_slice(&storage_rows_word.to_le_bytes());
     params[16..20].copy_from_slice(&shape.eps.to_le_bytes());
     encoder.bind(0, hyper_in);
     encoder.bind(1, branch);
@@ -4662,6 +4681,34 @@ pub fn encode_hc_inject_scale_add_rmsnorm_f16(
         shape.tokens * shape.num_streams,
         1,
         256,
+    )
+}
+
+/// Like [`encode_hc_inject_scale_add_rmsnorm_f16_g64`], writing contiguous row-major
+/// raw FP16 (`half4`) into `norm_half` for non-MXU TensorOps consumers.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_hc_inject_scale_add_rmsnorm_f16(
+    encoder: &Encoder<'_>,
+    shape: HcInjectRmsNormShape,
+    hyper_in: &Buffer,
+    branch: &Buffer,
+    inject_w: &Buffer,
+    norm_weight: &Buffer,
+    hyper_out: &Buffer,
+    norm_out: &Buffer,
+    norm_half: &Buffer,
+) -> Result<(), GpuError> {
+    encode_hc_inject_scale_add_rmsnorm_f16_inner(
+        encoder,
+        shape,
+        hyper_in,
+        branch,
+        inject_w,
+        norm_weight,
+        hyper_out,
+        norm_out,
+        norm_half,
+        true,
     )
 }
 
@@ -4684,7 +4731,7 @@ pub fn encode_hc_inject_scale_add_rmsnorm_f16_into(
         .checked_mul(shape.hidden_size)
         .ok_or_else(|| GpuError::Encode("hc_inject_rmsnorm_f16 cols overflow".into()))?;
     let dst = super::activation::RawF16Act::unpadded(norm_half.clone(), shape.tokens, cols)?;
-    encode_hc_inject_scale_add_rmsnorm_f16(
+    encode_hc_inject_scale_add_rmsnorm_f16_inner(
         encoder,
         shape,
         hyper_in,
@@ -4694,6 +4741,41 @@ pub fn encode_hc_inject_scale_add_rmsnorm_f16_into(
         hyper_out,
         norm_out,
         norm_half,
+        true,
+    )?;
+    Ok(dst)
+}
+
+/// Like [`encode_hc_inject_scale_add_rmsnorm_f16_into`], but skips writing unused FP32 `norm_out`
+/// when downstream planar `Q8` `_r8` HC kernels consume `norm_half` directly.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_hc_inject_scale_add_rmsnorm_f16_only_into(
+    encoder: &Encoder<'_>,
+    shape: HcInjectRmsNormShape,
+    hyper_in: &Buffer,
+    branch: &Buffer,
+    inject_w: &Buffer,
+    norm_weight: &Buffer,
+    hyper_out: &Buffer,
+    norm_out: &Buffer,
+    norm_half: &Buffer,
+) -> Result<super::activation::RawF16Act, GpuError> {
+    let cols = shape
+        .num_streams
+        .checked_mul(shape.hidden_size)
+        .ok_or_else(|| GpuError::Encode("hc_inject_rmsnorm_f16 cols overflow".into()))?;
+    let dst = super::activation::RawF16Act::unpadded(norm_half.clone(), shape.tokens, cols)?;
+    encode_hc_inject_scale_add_rmsnorm_f16_inner(
+        encoder,
+        shape,
+        hyper_in,
+        branch,
+        inject_w,
+        norm_weight,
+        hyper_out,
+        norm_out,
+        norm_half,
+        false,
     )?;
     Ok(dst)
 }
@@ -5129,12 +5211,14 @@ pub fn encode_bf16_router_shared_gate_f16x(
         rows * size_of::<f32>(),
         "bf16_router_shared_gate.shared_gate_out",
     )?;
-    if rows <= 16
-        && in_features.is_multiple_of(8)
+    if (2..=16).contains(&rows)
+        && in_features.is_multiple_of(64)
+        && x.span.start().is_multiple_of(16)
+        && router_and_shared_w_bf16.span.start().is_multiple_of(16)
         && encoder
             .device()
-            .max_threads_per_threadgroup(BF16_ROUTER_SHARED_GATE_F16X_R16_KERNEL)
-            .is_some()
+            .max_threads_per_threadgroup(BF16_ROUTER_SHARED_GATE_MMA_F32_KERNEL)
+            .is_some_and(|t| t >= 256)
     {
         let (flags, xh_buf, xh_tiles) = if let Some(xh) = x_half_out {
             check_min_bytes(
@@ -5142,12 +5226,12 @@ pub fn encode_bf16_router_shared_gate_f16x(
                 rows * in_features * size_of::<u16>(),
                 "bf16_router_shared_gate.x_half_out",
             )?;
-            let tiles = (rows * in_features / 4).div_ceil(128);
+            let tiles = (rows * in_features).div_ceil(4).div_ceil(256);
             (1u32, xh, tiles)
         } else {
             (0u32, router_out, 0usize)
         };
-        let col_tiles = total_out.div_ceil(4);
+        let col_tiles = total_out.div_ceil(8);
         encoder.bind(0, x);
         encoder.bind(1, router_and_shared_w_bf16);
         encoder.bind(2, router_out);
@@ -5158,11 +5242,50 @@ pub fn encode_bf16_router_shared_gate_f16x(
             [rows as u32, num_experts as u32, in_features as u32, flags],
         );
         return encoder.dispatch_threadgroups(
-            BF16_ROUTER_SHARED_GATE_F16X_R16_KERNEL,
+            BF16_ROUTER_SHARED_GATE_MMA_F32_KERNEL,
             col_tiles + xh_tiles,
             1,
-            128,
+            256,
         );
+    }
+    if rows <= 32 && in_features.is_multiple_of(8) {
+        if let Some(max_threads) = encoder
+            .device()
+            .max_threads_per_threadgroup(BF16_ROUTER_SHARED_GATE_F16X_R16_KERNEL)
+        {
+            let use_256 = max_threads >= 256;
+            if use_256 || rows <= 16 {
+                let threads = if use_256 { 256usize } else { 128usize };
+                let cols_per_tg = if use_256 { 2usize } else { 4usize };
+                let (flags, xh_buf, xh_tiles) = if let Some(xh) = x_half_out {
+                    check_min_bytes(
+                        xh,
+                        rows * in_features * size_of::<u16>(),
+                        "bf16_router_shared_gate.x_half_out",
+                    )?;
+                    let tiles = (rows * in_features).div_ceil(4).div_ceil(threads);
+                    (1u32, xh, tiles)
+                } else {
+                    (0u32, router_out, 0usize)
+                };
+                let col_tiles = total_out.div_ceil(cols_per_tg);
+                encoder.bind(0, x);
+                encoder.bind(1, router_and_shared_w_bf16);
+                encoder.bind(2, router_out);
+                encoder.bind(3, shared_gate_out);
+                encoder.bind(4, xh_buf);
+                encoder.set_u32x4(
+                    5,
+                    [rows as u32, num_experts as u32, in_features as u32, flags],
+                );
+                return encoder.dispatch_threadgroups(
+                    BF16_ROUTER_SHARED_GATE_F16X_R16_KERNEL,
+                    col_tiles + xh_tiles,
+                    1,
+                    threads,
+                );
+            }
+        }
     }
 
     let (flags, xh_buf, xh_tiles) = if let Some(xh) = x_half_out {
@@ -6505,6 +6628,472 @@ pub fn encode_gdn_step_tree_wy_deferred_batched8(
     )
 }
 
+/// Byte size of one double-buffered (`2` ping-pong slots x `3` carry taps x `conv_dim`)
+/// FP32 GDN `conv_state` slab consumed by the single-dispatch fused GDN decode kernels.
+pub const fn gdn_conv_state_slab_bytes(conv_dim: usize) -> usize {
+    2 * 3 * conv_dim * size_of::<f32>()
+}
+
+/// Warp schedule selector for single-dispatch TG-SRAM GDN decode (`S7b`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GdnDecodeWarpSchedule {
+    /// Select `_sg16` (`512` threads = `16` warps, `8` state rows/warp) when `lanes.len() == 1`
+    /// and the PSO supports `>= 512` threads/TG; select `_sg8` (`256` threads = `8` warps,
+    /// `16` state rows/warp) when `lanes.len() >= 2`.
+    Auto,
+    /// Force `_sg8` (`256` threads/TG).
+    Sg8,
+    /// Force `_sg16` (`512` threads/TG).
+    Sg16,
+}
+
+/// Per-lane descriptor for [`encode_gdn_decode_deferred_f32_batched8_into`].
+#[derive(Clone, Copy)]
+pub struct GdnDecodeDeferredLaneArg<'a> {
+    pub row_offset: usize,
+    pub tokens: usize,
+    pub pending_tokens: usize,
+    pub cap_rows: usize,
+    /// Active ping-pong slot (`0` or `1`) in `pending_slab`.
+    pub cur_slot: usize,
+    /// Active ping-pong slot (`0` or `1`) in double-buffered `conv_state_slab`.
+    pub cur_conv_slot: usize,
+    /// Contiguous 2-slot FP32 `conv_state` buffer (`gdn_conv_state_slab_bytes(conv_dim)`).
+    pub conv_state_slab: &'a Buffer,
+    /// FP32 `[value_heads, 128, 128]` recurrent state buffer.
+    pub recurrent_state: &'a Buffer,
+    /// Contiguous 2-slot FP32 pending slab (`gdn_deferred_slab_bytes(cap_rows, conv_dim, v_heads)`).
+    pub pending_slab: &'a Buffer,
+}
+
+/// Per-lane descriptor for [`encode_gdn_decode_tree_wy_deferred_f32_batched8_into`]
+/// (supports mixed tree and linear-chain lanes in one dispatch).
+#[derive(Clone, Copy)]
+pub struct GdnDecodeDeferredTreeLaneArg<'a> {
+    pub lane: GdnDecodeDeferredLaneArg<'a>,
+    /// Optional `[tokens, 4]` `i32` tree conv1d gather indices (`None` for linear chain).
+    pub conv_idx: Option<&'a Buffer>,
+    /// Optional `[tokens]` `i32` topological parent indices (`None` for linear chain).
+    pub parents: Option<&'a Buffer>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_gdn_decode_deferred_batched8_common(
+    encoder: &Encoder<'_>,
+    lanes: &[GdnDecodeDeferredTreeLaneArg<'_>],
+    is_tree_kernel: bool,
+    schedule: GdnDecodeWarpSchedule,
+    total_rows: usize,
+    conv_dim: usize,
+    v_heads: usize,
+    k_heads: usize,
+    eps: f32,
+    qkv_f32: &Buffer,
+    z_f32: &Buffer,
+    a_f32: &Buffer,
+    b_f32: &Buffer,
+    conv_weight_bf16: &Buffer,
+    a_log: &Buffer,
+    dt_bias: &Buffer,
+    norm_weight: &Buffer,
+    out_half: &Buffer,
+) -> Result<super::activation::RawF16Act, GpuError> {
+    let num_lanes = lanes.len();
+    let key_total = k_heads.checked_mul(128).ok_or_else(|| {
+        GpuError::Encode("gdn_decode_deferred_f32_batched8 key_total overflow".to_owned())
+    })?;
+    let val_total = v_heads.checked_mul(128).ok_or_else(|| {
+        GpuError::Encode("gdn_decode_deferred_f32_batched8 val_total overflow".to_owned())
+    })?;
+    let expected_conv_dim = 2usize
+        .checked_mul(key_total)
+        .and_then(|v| v.checked_add(val_total))
+        .ok_or_else(|| {
+            GpuError::Encode("gdn_decode_deferred_f32_batched8 conv_dim overflow".to_owned())
+        })?;
+    if num_lanes == 0
+        || num_lanes > MAX_GDN_BATCHED_DECODE_LANES
+        || total_rows == 0
+        || total_rows > u16::MAX as usize
+        || k_heads == 0
+        || v_heads == 0
+        || !v_heads.is_multiple_of(k_heads)
+        || conv_dim != expected_conv_dim
+        || !conv_dim.is_multiple_of(4)
+        || !(eps.is_finite() && eps > 0.0)
+    {
+        return Err(GpuError::Encode(
+            "gdn_decode_deferred_f32_batched8 invalid shape, eps, or lane count".to_owned(),
+        ));
+    }
+    if !qkv_f32.span.start().is_multiple_of(16)
+        || !(qkv_f32.gpu_address() as usize).is_multiple_of(16)
+        || !z_f32.span.start().is_multiple_of(16)
+        || !(z_f32.gpu_address() as usize).is_multiple_of(16)
+        || !norm_weight.span.start().is_multiple_of(16)
+        || !(norm_weight.gpu_address() as usize).is_multiple_of(16)
+        || !conv_weight_bf16.span.start().is_multiple_of(8)
+        || !(conv_weight_bf16.gpu_address() as usize).is_multiple_of(8)
+        || !out_half.span.start().is_multiple_of(8)
+        || !(out_half.gpu_address() as usize).is_multiple_of(8)
+    {
+        return Err(GpuError::Encode(
+            "gdn_decode_deferred_f32_batched8 requires aligned qkv/z/norm/conv_weight/out_half"
+                .to_owned(),
+        ));
+    }
+    check_min_bytes(
+        qkv_f32,
+        total_rows * conv_dim * size_of::<f32>(),
+        "gdn_decode_deferred.qkv_f32",
+    )?;
+    check_min_bytes(
+        z_f32,
+        total_rows * val_total * size_of::<f32>(),
+        "gdn_decode_deferred.z_f32",
+    )?;
+    check_min_bytes(
+        a_f32,
+        total_rows * v_heads * size_of::<f32>(),
+        "gdn_decode_deferred.a_f32",
+    )?;
+    check_min_bytes(
+        b_f32,
+        total_rows * v_heads * size_of::<f32>(),
+        "gdn_decode_deferred.b_f32",
+    )?;
+    check_min_bytes(
+        conv_weight_bf16,
+        conv_dim * 4 * size_of::<u16>(),
+        "gdn_decode_deferred.conv_weight",
+    )?;
+    check_min_bytes(
+        a_log,
+        v_heads * size_of::<f32>(),
+        "gdn_decode_deferred.a_log",
+    )?;
+    check_min_bytes(
+        dt_bias,
+        v_heads * size_of::<f32>(),
+        "gdn_decode_deferred.dt_bias",
+    )?;
+    check_min_bytes(
+        norm_weight,
+        128 * size_of::<f32>(),
+        "gdn_decode_deferred.norm_weight",
+    )?;
+    check_min_bytes(
+        out_half,
+        total_rows * val_total * size_of::<u16>(),
+        "gdn_decode_deferred.out_half",
+    )?;
+
+    let conv_slab_min = gdn_conv_state_slab_bytes(conv_dim);
+    let state_min = v_heads * 128 * 128 * size_of::<f32>();
+    let mut cur_slot_mask = 0u32;
+    let mut cur_conv_slot_mask = 0u32;
+    let mut tree_lane_mask = 0u32;
+    let mut spans: [(usize, usize); MAX_GDN_BATCHED_DECODE_LANES] =
+        [(0, 0); MAX_GDN_BATCHED_DECODE_LANES];
+
+    for (slot, entry) in lanes.iter().enumerate() {
+        let l = &entry.lane;
+        if l.tokens > 16
+            || l.cap_rows == 0
+            || l.tokens > l.cap_rows
+            || l.pending_tokens > l.cap_rows
+            || l.pending_tokens > u8::MAX as usize
+            || l.cur_slot > 1
+            || l.cur_conv_slot > 1
+            || l.row_offset
+                .checked_add(l.tokens)
+                .is_none_or(|end| end > total_rows)
+        {
+            return Err(GpuError::Encode(
+                "gdn_decode_deferred_f32_batched8 invalid lane slice parameters".to_owned(),
+            ));
+        }
+        let end = l.row_offset + l.tokens;
+        for &(prev_start, prev_end) in &spans[..slot] {
+            if l.row_offset < prev_end && prev_start < end {
+                return Err(GpuError::Encode(
+                    "gdn_decode_deferred_f32_batched8 requires non-overlapping lane row slices"
+                        .to_owned(),
+                ));
+            }
+        }
+        spans[slot] = (l.row_offset, end);
+
+        if !l.conv_state_slab.span.start().is_multiple_of(16)
+            || !(l.conv_state_slab.gpu_address() as usize).is_multiple_of(16)
+            || !l.recurrent_state.span.start().is_multiple_of(16)
+            || !(l.recurrent_state.gpu_address() as usize).is_multiple_of(16)
+            || !l.pending_slab.span.start().is_multiple_of(16)
+            || !(l.pending_slab.gpu_address() as usize).is_multiple_of(16)
+        {
+            return Err(GpuError::Encode(
+                "gdn_decode_deferred_f32_batched8 requires 16-byte aligned state/conv/slab buffers"
+                    .to_owned(),
+            ));
+        }
+        check_min_bytes(
+            l.conv_state_slab,
+            conv_slab_min,
+            "gdn_decode_deferred.conv_state_slab",
+        )?;
+        check_min_bytes(
+            l.recurrent_state,
+            state_min,
+            "gdn_decode_deferred.recurrent_state",
+        )?;
+        check_min_bytes(
+            l.pending_slab,
+            gdn_deferred_slab_bytes(l.cap_rows, conv_dim, v_heads),
+            "gdn_decode_deferred.pending_slab",
+        )?;
+
+        match (entry.conv_idx, entry.parents) {
+            (Some(ci), Some(pa)) => {
+                if !is_tree_kernel {
+                    return Err(GpuError::Encode(
+                        "linear gdn_decode_deferred_f32_batched8 does not accept tree buffers"
+                            .to_owned(),
+                    ));
+                }
+                if !ci.span.start().is_multiple_of(4) || !pa.span.start().is_multiple_of(4) {
+                    return Err(GpuError::Encode(
+                        "gdn_decode_tree_wy_deferred requires 4-byte aligned conv_idx and parents"
+                            .to_owned(),
+                    ));
+                }
+                if l.tokens > 0 {
+                    check_min_bytes(
+                        ci,
+                        l.tokens * 4 * size_of::<i32>(),
+                        "gdn_decode_tree_wy_deferred.conv_idx",
+                    )?;
+                    check_min_bytes(
+                        pa,
+                        l.tokens * size_of::<i32>(),
+                        "gdn_decode_tree_wy_deferred.parents",
+                    )?;
+                }
+                tree_lane_mask |= 1u32 << slot;
+            }
+            (None, None) => {}
+            _ => {
+                return Err(GpuError::Encode(
+                    "gdn_decode_tree_wy_deferred requires conv_idx and parents together".to_owned(),
+                ));
+            }
+        }
+        if l.cur_slot == 1 {
+            cur_slot_mask |= 1u32 << slot;
+        }
+        if l.cur_conv_slot == 1 {
+            cur_conv_slot_mask |= 1u32 << slot;
+        }
+    }
+
+    let (sg8_kernel, sg16_kernel) = if is_tree_kernel {
+        (
+            GDN_DECODE_TREE_WY_DEFERRED_F32_BATCHED8_SG8_KERNEL,
+            GDN_DECODE_TREE_WY_DEFERRED_F32_BATCHED8_SG16_KERNEL,
+        )
+    } else {
+        (
+            GDN_DECODE_DEFERRED_F32_BATCHED8_SG8_KERNEL,
+            GDN_DECODE_DEFERRED_F32_BATCHED8_SG16_KERNEL,
+        )
+    };
+    let (kernel, threads) = match schedule {
+        GdnDecodeWarpSchedule::Sg16 => {
+            let max_t = encoder
+                .device()
+                .max_threads_per_threadgroup(sg16_kernel)
+                .unwrap_or(0);
+            if max_t < 512 {
+                return Err(GpuError::Encode(format!(
+                    "{sg16_kernel} requires 512 threads/TG, but device maxTotalThreadsPerThreadgroup is {max_t}"
+                )));
+            }
+            (sg16_kernel, 512usize)
+        }
+        GdnDecodeWarpSchedule::Sg8 => (sg8_kernel, 256usize),
+        GdnDecodeWarpSchedule::Auto => {
+            if num_lanes == 1
+                && encoder
+                    .device()
+                    .max_threads_per_threadgroup(sg16_kernel)
+                    .is_some_and(|m| m >= 512)
+            {
+                (sg16_kernel, 512usize)
+            } else {
+                (sg8_kernel, 256usize)
+            }
+        }
+    };
+
+    // Pack 416-byte `GdnDecodeDeferredBatched8Params`.
+    let mut params = [0u8; 416];
+    params[0..4].copy_from_slice(&(num_lanes as u32).to_le_bytes());
+    params[4..8].copy_from_slice(&(conv_dim as u32).to_le_bytes());
+    params[8..12].copy_from_slice(&(v_heads as u32).to_le_bytes());
+    params[12..16].copy_from_slice(&(k_heads as u32).to_le_bytes());
+    params[16..20].copy_from_slice(&cur_slot_mask.to_le_bytes());
+    params[20..24].copy_from_slice(&cur_conv_slot_mask.to_le_bytes());
+    params[24..28].copy_from_slice(&tree_lane_mask.to_le_bytes());
+    params[28..32].copy_from_slice(&eps.to_le_bytes());
+
+    for (slot, entry) in lanes.iter().enumerate() {
+        let l = &entry.lane;
+        let pack =
+            (l.row_offset as u32) | ((l.tokens as u32) << 16) | ((l.pending_tokens as u32) << 24);
+        let lp_off = 32 + slot * 4;
+        let cr_off = 64 + slot * 4;
+        params[lp_off..lp_off + 4].copy_from_slice(&pack.to_le_bytes());
+        params[cr_off..cr_off + 4].copy_from_slice(&(l.cap_rows as u32).to_le_bytes());
+
+        let cs_off = 96 + slot * 8;
+        let st_off = 160 + slot * 8;
+        let sl_off = 224 + slot * 8;
+        let ci_off = 288 + slot * 8;
+        let pa_off = 352 + slot * 8;
+        params[cs_off..cs_off + 8].copy_from_slice(&l.conv_state_slab.gpu_address().to_le_bytes());
+        params[st_off..st_off + 8].copy_from_slice(&l.recurrent_state.gpu_address().to_le_bytes());
+        params[sl_off..sl_off + 8].copy_from_slice(&l.pending_slab.gpu_address().to_le_bytes());
+        if let Some(ci) = entry.conv_idx {
+            params[ci_off..ci_off + 8].copy_from_slice(&ci.gpu_address().to_le_bytes());
+            encoder.use_resource_read(ci);
+        }
+        if let Some(pa) = entry.parents {
+            params[pa_off..pa_off + 8].copy_from_slice(&pa.gpu_address().to_le_bytes());
+            encoder.use_resource_read(pa);
+        }
+        encoder.use_resource_read_write(l.conv_state_slab);
+        encoder.use_resource_read_write(l.recurrent_state);
+        encoder.use_resource_read_write(l.pending_slab);
+    }
+
+    let dst = super::activation::RawF16Act::unpadded(out_half.clone(), total_rows, val_total)?;
+    encoder.bind(0, qkv_f32);
+    encoder.bind(1, z_f32);
+    encoder.bind(2, a_f32);
+    encoder.bind(3, b_f32);
+    encoder.bind(4, conv_weight_bf16);
+    encoder.bind(5, a_log);
+    encoder.bind(6, dt_bias);
+    encoder.bind(7, norm_weight);
+    encoder.bind(8, out_half);
+    encoder.set_inline_bytes(9, &params);
+    encoder.dispatch_threadgroups(kernel, v_heads, num_lanes, threads)?;
+    Ok(dst)
+}
+
+/// Single-dispatch TG-SRAM fused linear GDN speculative decode (`S7b`) writing
+/// `half4` directly into `out_half` (`RawF16Act`) for `out_proj`.
+///
+/// Updates double-buffered `conv_state_slab` (`cur_conv_slot` -> `1 - cur_conv_slot`)
+/// so `key_repeat > 1` TGs execute race-free. Caller must flip `cur_conv_slot ^= 1`
+/// once the enclosing command buffer completes.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_gdn_decode_deferred_f32_batched8_into(
+    encoder: &Encoder<'_>,
+    lanes: &[GdnDecodeDeferredLaneArg<'_>],
+    schedule: GdnDecodeWarpSchedule,
+    total_rows: usize,
+    conv_dim: usize,
+    v_heads: usize,
+    k_heads: usize,
+    eps: f32,
+    qkv_f32: &Buffer,
+    z_f32: &Buffer,
+    a_f32: &Buffer,
+    b_f32: &Buffer,
+    conv_weight_bf16: &Buffer,
+    a_log: &Buffer,
+    dt_bias: &Buffer,
+    norm_weight: &Buffer,
+    out_half: &Buffer,
+) -> Result<super::activation::RawF16Act, GpuError> {
+    let mut wrapped: Vec<GdnDecodeDeferredTreeLaneArg<'_>> = Vec::with_capacity(lanes.len());
+    for &lane in lanes {
+        wrapped.push(GdnDecodeDeferredTreeLaneArg {
+            lane,
+            conv_idx: None,
+            parents: None,
+        });
+    }
+    encode_gdn_decode_deferred_batched8_common(
+        encoder,
+        &wrapped,
+        false,
+        schedule,
+        total_rows,
+        conv_dim,
+        v_heads,
+        k_heads,
+        eps,
+        qkv_f32,
+        z_f32,
+        a_f32,
+        b_f32,
+        conv_weight_bf16,
+        a_log,
+        dt_bias,
+        norm_weight,
+        out_half,
+    )
+}
+
+/// Single-dispatch TG-SRAM fused tree/mixed WY GDN speculative decode (`S7b`)
+/// writing `half4` directly into `out_half` (`RawF16Act`) for `out_proj`.
+///
+/// Solves `KK^T`, `QK^T`, and `T^{-1}` once per `(value_head, lane)` and updates
+/// double-buffered `conv_state_slab` (`cur_conv_slot` -> `1 - cur_conv_slot`).
+/// Caller must flip `cur_conv_slot ^= 1` once the enclosing command buffer completes.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_gdn_decode_tree_wy_deferred_f32_batched8_into(
+    encoder: &Encoder<'_>,
+    lanes: &[GdnDecodeDeferredTreeLaneArg<'_>],
+    schedule: GdnDecodeWarpSchedule,
+    total_rows: usize,
+    conv_dim: usize,
+    v_heads: usize,
+    k_heads: usize,
+    eps: f32,
+    qkv_f32: &Buffer,
+    z_f32: &Buffer,
+    a_f32: &Buffer,
+    b_f32: &Buffer,
+    conv_weight_bf16: &Buffer,
+    a_log: &Buffer,
+    dt_bias: &Buffer,
+    norm_weight: &Buffer,
+    out_half: &Buffer,
+) -> Result<super::activation::RawF16Act, GpuError> {
+    encode_gdn_decode_deferred_batched8_common(
+        encoder,
+        lanes,
+        true,
+        schedule,
+        total_rows,
+        conv_dim,
+        v_heads,
+        k_heads,
+        eps,
+        qkv_f32,
+        z_f32,
+        a_f32,
+        b_f32,
+        conv_weight_bf16,
+        a_log,
+        dt_bias,
+        norm_weight,
+        out_half,
+    )
+}
+
 /// Like [`encode_hc_gated_mix_to_f16_g64`], reading `up_gate_bf16` from packed
 /// `BF16` (`u16`) to halve `up` projection write + read DRAM traffic on prefill.
 #[allow(clippy::too_many_arguments)]
@@ -6835,8 +7424,8 @@ pub fn encode_ngram_hash_splitmix64_u32(
     )
 }
 
-/// Scale/bias element dtype for 2-buffer SoA raw `Q4G64` row-cache slabs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Scale/bias element dtype for 2-buffer SoA raw affine `G64` row-cache slabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RowCacheScaleDtype {
     Bf16,
     F16,
@@ -6947,6 +7536,236 @@ pub fn encode_row_cache_gather_q4g64_f32(
     encoder.set_bytes(4, &params);
     encoder.dispatch_threadgroups(
         ROW_CACHE_GATHER_Q4G64_F32_KERNEL,
+        shape.num_lookups,
+        1,
+        SIMDGROUP_WIDTH,
+    )
+}
+
+/// Quantization bit width for 2-buffer SoA raw affine `group_size = 64`
+/// row-cache slabs (`Q4G64`, `Q5G64`, `Q6G64`, `Q8G64`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RowCacheAffineBits {
+    Q4,
+    Q5,
+    Q6,
+    Q8,
+}
+
+impl RowCacheAffineBits {
+    /// Quantization bit width (`4`, `5`, `6`, or `8`).
+    pub const fn bits(self) -> u8 {
+        match self {
+            Self::Q4 => 4,
+            Self::Q5 => 5,
+            Self::Q6 => 6,
+            Self::Q8 => 8,
+        }
+    }
+
+    /// Parse a quantization bit width (`4`, `5`, `6`, or `8`).
+    pub const fn from_bits(bits: u8) -> Option<Self> {
+        match bits {
+            4 => Some(Self::Q4),
+            5 => Some(Self::Q5),
+            6 => Some(Self::Q6),
+            8 => Some(Self::Q8),
+            _ => None,
+        }
+    }
+
+    /// Packed `u32` words per 64-element quantization group (`8`, `10`, `12`, or `16`).
+    pub const fn words_per_group(self) -> usize {
+        (self.bits() as usize) * 2
+    }
+
+    /// Packed payload bytes per row for a `64`-aligned `row_width`.
+    pub const fn packed_bytes_per_row(self, row_width: usize) -> usize {
+        (row_width / 64) * self.words_per_group() * size_of::<u32>()
+    }
+}
+
+/// Unified format descriptor for 2-buffer SoA raw affine `group_size = 64`
+/// row-cache slabs (`Q4G64`, `Q5G64`, `Q6G64`, `Q8G64` with `BF16` or `F16`
+/// scales/biases).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RowCacheAffineG64Format {
+    pub bits: RowCacheAffineBits,
+    pub scale_dtype: RowCacheScaleDtype,
+}
+
+impl RowCacheAffineG64Format {
+    /// Construct a format descriptor from bit width and scale/bias dtype.
+    pub const fn new(bits: RowCacheAffineBits, scale_dtype: RowCacheScaleDtype) -> Self {
+        Self { bits, scale_dtype }
+    }
+
+    /// Construct a `Q4G64` format descriptor.
+    pub const fn q4(scale_dtype: RowCacheScaleDtype) -> Self {
+        Self {
+            bits: RowCacheAffineBits::Q4,
+            scale_dtype,
+        }
+    }
+
+    /// Whether scales and biases are stored as `BF16` (`false` means `F16`).
+    pub const fn scale_is_bf16(self) -> bool {
+        matches!(self.scale_dtype, RowCacheScaleDtype::Bf16)
+    }
+
+    /// Packed quantized payload bytes per row (`(row_width / 64) * bits * 8`).
+    pub const fn packed_bytes_per_row(self, row_width: usize) -> usize {
+        self.bits.packed_bytes_per_row(row_width)
+    }
+
+    /// Interleaved `(scale_u16, bias_u16)` metadata bytes per row (`(row_width / 64) * 4`).
+    pub const fn meta_bytes_per_row(self, row_width: usize) -> usize {
+        (row_width / 64) * 4
+    }
+
+    /// Total interleaved row stride in bytes (`packed + meta`).
+    pub const fn row_stride_bytes(self, row_width: usize) -> usize {
+        self.packed_bytes_per_row(row_width) + self.meta_bytes_per_row(row_width)
+    }
+}
+
+/// Shape descriptor for [`encode_row_cache_gather_affine_g64_f32`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowCacheGatherAffineG64Shape {
+    pub num_lookups: usize,
+    pub row_width: usize,
+    pub allocated_slots: usize,
+    pub format: RowCacheAffineG64Format,
+}
+
+impl RowCacheGatherAffineG64Shape {
+    /// Validate dimensions (`row_width` must be non-zero and divisible by `64`).
+    pub fn new(
+        num_lookups: usize,
+        row_width: usize,
+        allocated_slots: usize,
+        format: RowCacheAffineG64Format,
+    ) -> Result<Self, GpuError> {
+        if row_width == 0 || !row_width.is_multiple_of(64) {
+            return Err(GpuError::Encode(format!(
+                "RowCacheGatherAffineG64Shape requires non-zero row_width divisible by 64, got {row_width}"
+            )));
+        }
+        Ok(Self {
+            num_lookups,
+            row_width,
+            allocated_slots,
+            format,
+        })
+    }
+
+    /// Packed quantized payload bytes per row for `format` and `row_width`.
+    pub const fn packed_bytes_per_row(format: RowCacheAffineG64Format, row_width: usize) -> usize {
+        format.packed_bytes_per_row(row_width)
+    }
+
+    /// Interleaved `(scale_u16, bias_u16)` metadata bytes per row (`(row_width / 64) * 4`).
+    pub const fn meta_bytes_per_row(row_width: usize) -> usize {
+        (row_width / 64) * 4
+    }
+}
+
+/// Dispatch raw affine `G64` row-cache gather into exact `FP32`.
+///
+/// Routes [`RowCacheAffineBits::Q4`] directly to [`encode_row_cache_gather_q4g64_f32`]
+/// so `Q4G64` keeps its untouched fast kernel, and dispatches
+/// [`ROW_CACHE_GATHER_AFFINE_G64_F32_KERNEL`] for `Q5G64`, `Q6G64`, and `Q8G64`.
+/// Any slot index equal to [`ROW_CACHE_SENTINEL_SLOT`] or `>= allocated_slots` is
+/// safely zero-filled in the kernel without touching the slab buffers.
+pub fn encode_row_cache_gather_affine_g64_f32(
+    encoder: &Encoder<'_>,
+    shape: RowCacheGatherAffineG64Shape,
+    slot_ids: &Buffer,
+    slab_packed: &Buffer,
+    slab_meta: &Buffer,
+    out_f32: &Buffer,
+) -> Result<(), GpuError> {
+    if shape.row_width == 0 || !shape.row_width.is_multiple_of(64) {
+        return Err(GpuError::Encode(format!(
+            "encode_row_cache_gather_affine_g64_f32 requires non-zero row_width divisible by 64, got {}",
+            shape.row_width
+        )));
+    }
+    if shape.format.bits == RowCacheAffineBits::Q4 {
+        let q4_shape = RowCacheGatherQ4G64Shape::new(
+            shape.num_lookups,
+            shape.row_width,
+            shape.allocated_slots,
+            shape.format.scale_dtype,
+        )?;
+        return encode_row_cache_gather_q4g64_f32(
+            encoder,
+            q4_shape,
+            slot_ids,
+            slab_packed,
+            slab_meta,
+            out_f32,
+        );
+    }
+    if shape.num_lookups == 0 {
+        return Ok(());
+    }
+    check_span_align(slot_ids, 4, "row_cache_gather_affine.slot_ids")?;
+    check_span_align(slab_packed, 4, "row_cache_gather_affine.slab_packed")?;
+    check_span_align(slab_meta, 4, "row_cache_gather_affine.slab_meta")?;
+    if !out_f32.span.start().is_multiple_of(16) {
+        return Err(GpuError::Encode(
+            "row_cache_gather_affine_g64_f32 requires 16-byte aligned out_f32".to_owned(),
+        ));
+    }
+    check_min_bytes(
+        slot_ids,
+        shape.num_lookups * size_of::<u32>(),
+        "row_cache_gather_affine.slot_ids",
+    )?;
+    let need_packed = shape
+        .allocated_slots
+        .checked_mul(shape.format.packed_bytes_per_row(shape.row_width))
+        .ok_or_else(|| {
+            GpuError::Encode("row_cache_gather_affine slab_packed size overflow".into())
+        })?;
+    let need_meta = shape
+        .allocated_slots
+        .checked_mul(shape.format.meta_bytes_per_row(shape.row_width))
+        .ok_or_else(|| {
+            GpuError::Encode("row_cache_gather_affine slab_meta size overflow".into())
+        })?;
+    let need_out = shape
+        .num_lookups
+        .checked_mul(shape.row_width)
+        .and_then(|v| v.checked_mul(size_of::<f32>()))
+        .ok_or_else(|| GpuError::Encode("row_cache_gather_affine out_f32 size overflow".into()))?;
+    check_min_bytes(
+        slab_packed,
+        need_packed,
+        "row_cache_gather_affine.slab_packed",
+    )?;
+    check_min_bytes(slab_meta, need_meta, "row_cache_gather_affine.slab_meta")?;
+    check_min_bytes(out_f32, need_out, "row_cache_gather_affine.out_f32")?;
+
+    let scale_flag = match shape.format.scale_dtype {
+        RowCacheScaleDtype::Bf16 => 1u32,
+        RowCacheScaleDtype::F16 => 0u32,
+    };
+    let flags = scale_flag | (u32::from(shape.format.bits.bits()) << 8);
+    let mut params = [0u8; 16];
+    params[0..4].copy_from_slice(&(shape.num_lookups as u32).to_le_bytes());
+    params[4..8].copy_from_slice(&(shape.row_width as u32).to_le_bytes());
+    params[8..12].copy_from_slice(&(shape.allocated_slots as u32).to_le_bytes());
+    params[12..16].copy_from_slice(&flags.to_le_bytes());
+
+    encoder.bind(0, slot_ids);
+    encoder.bind(1, slab_packed);
+    encoder.bind(2, slab_meta);
+    encoder.bind(3, out_f32);
+    encoder.set_bytes(4, &params);
+    encoder.dispatch_threadgroups(
+        ROW_CACHE_GATHER_AFFINE_G64_F32_KERNEL,
         shape.num_lookups,
         1,
         SIMDGROUP_WIDTH,
@@ -10462,5 +11281,203 @@ mod tests {
             "[Phase-0 Compaction c=2 (5 cap + 30L GDN + 10L QSA)] serial: {p0_s:.1} us | batched+concurrent: {p0_b:.1} us | delta: {:.1}%",
             (p0_b - p0_s) / p0_s * 100.0
         );
+    }
+
+    #[test]
+    fn row_cache_affine_g64_format_and_shape_geometry() {
+        let cases = [
+            (RowCacheAffineBits::Q4, 4u8, 8usize, 64usize, 88usize - 16),
+            (RowCacheAffineBits::Q5, 5, 10, 80, 88),
+            (RowCacheAffineBits::Q6, 6, 12, 96, 104),
+            (RowCacheAffineBits::Q8, 8, 16, 128, 136),
+        ];
+        for (bits, raw_bits, words_per_group, packed_128, stride_128) in cases {
+            assert_eq!(bits.bits(), raw_bits);
+            assert_eq!(RowCacheAffineBits::from_bits(raw_bits), Some(bits));
+            assert_eq!(bits.words_per_group(), words_per_group);
+            let fmt = RowCacheAffineG64Format::new(bits, RowCacheScaleDtype::Bf16);
+            assert!(fmt.scale_is_bf16());
+            assert_eq!(fmt.packed_bytes_per_row(128), packed_128);
+            assert_eq!(fmt.meta_bytes_per_row(128), 8);
+            assert_eq!(fmt.row_stride_bytes(128), stride_128);
+            assert_eq!(fmt.packed_bytes_per_row(192), packed_128 * 3 / 2);
+            assert_eq!(fmt.meta_bytes_per_row(192), 12);
+            assert!(RowCacheGatherAffineG64Shape::new(4, 192, 8, fmt).is_ok());
+            assert!(RowCacheGatherAffineG64Shape::new(4, 0, 8, fmt).is_err());
+            assert!(RowCacheGatherAffineG64Shape::new(4, 96, 8, fmt).is_err());
+        }
+        assert_eq!(RowCacheAffineBits::from_bits(3), None);
+        assert_eq!(RowCacheAffineBits::from_bits(7), None);
+        assert!(!RowCacheAffineG64Format::q4(RowCacheScaleDtype::F16).scale_is_bf16());
+    }
+
+    fn bf16_bits_to_f32(bits: u16) -> f32 {
+        f32::from_bits(u32::from(bits) << 16)
+    }
+
+    fn f16_bits_to_f32(bits: u16) -> f32 {
+        let sign = u32::from((bits >> 15) & 1) << 31;
+        let exp = u32::from((bits >> 10) & 0x1f);
+        let mant = u32::from(bits & 0x03ff);
+        if exp == 0 {
+            if mant == 0 {
+                f32::from_bits(sign)
+            } else {
+                let mut m = mant;
+                let mut e = -14i32;
+                while (m & 0x0400) == 0 {
+                    m <<= 1;
+                    e -= 1;
+                }
+                m &= 0x03ff;
+                let f_exp = ((e + 127) as u32) << 23;
+                f32::from_bits(sign | f_exp | (m << 13))
+            }
+        } else if exp == 0x1f {
+            f32::from_bits(sign | 0x7f80_0000 | (mant << 13))
+        } else {
+            let f_exp = (exp + 112) << 23;
+            f32::from_bits(sign | f_exp | (mant << 13))
+        }
+    }
+
+    #[test]
+    fn bf16_router_shared_gate_f16x_r16_matches_fp64_reference() {
+        const TOLERANCE_ABS: f64 = 1e-3;
+        const TOLERANCE_REL: f64 = 2e-4;
+
+        let dev = Device::open(&[
+            BF16_ROUTER_SHARED_GATE_F16X_KERNEL,
+            BF16_ROUTER_SHARED_GATE_F16X_R16_KERNEL,
+        ])
+        .expect("open Metal device for bf16_router_shared_gate_f16x_r16 test");
+
+        let max_t = dev.max_threads_per_threadgroup(BF16_ROUTER_SHARED_GATE_F16X_R16_KERNEL);
+        assert!(
+            max_t.is_some_and(|m| m >= 256),
+            "bf16_router_shared_gate_f16x_r16_f32 must support at least 256 threads/TG, got {max_t:?}"
+        );
+        if crate::nn::HardwareTier::from_device(&dev) == crate::nn::HardwareTier::TensorOps {
+            assert_eq!(
+                max_t,
+                Some(1024),
+                "bf16_router_shared_gate_f16x_r16_f32 must stay below VGPR cliff (maxTotalThreadsPerThreadgroup == 1024)"
+            );
+        }
+
+        // Cover 256-thread 2-col/TG split-K across `rows in {1, 8, 9, 15, 16, 24, 32}`,
+        // `num_experts` in `{128, 256}`, `x_half_out` None/Some, aligned and 4B-misaligned views,
+        // plus short (`256`), exact 1-pass (`2048`), and multi-pass (`2112`) `in_features`.
+        let cases: &[(usize, usize, usize, bool, bool)] = &[
+            (1, 128, 2048, false, true),
+            (8, 256, 2048, false, true),
+            (8, 256, 2112, true, false),
+            (9, 128, 2048, false, true),
+            (15, 128, 256, true, false),
+            (16, 256, 2048, true, true),
+            (16, 256, 2112, false, false),
+            (24, 128, 2048, true, true),
+            (24, 256, 2112, false, false),
+            (32, 256, 2048, true, true),
+            (32, 128, 2048, false, false),
+            (32, 256, 2112, true, true),
+        ];
+
+        for &(rows, num_experts, in_features, with_x_half, aligned16) in cases {
+            let total_out = num_experts + 1;
+            let seed = ((rows as u64) << 32) ^ ((num_experts as u64) << 16) ^ (in_features as u64);
+            let x_vals = det_f32(rows * in_features, seed ^ 0x11, 1.25);
+            let w_f32 = det_f32(total_out * in_features, seed ^ 0x22, 0.35);
+            let w_bf16: Vec<u16> = w_f32.iter().map(|&v| f32_to_bf16_bits(v)).collect();
+
+            let x_buf = if aligned16 {
+                write_f32_buf(&dev, &x_vals)
+            } else {
+                let mut padded = Vec::with_capacity(x_vals.len() + 1);
+                padded.push(0.0f32);
+                padded.extend_from_slice(&x_vals);
+                let raw = write_f32_buf(&dev, &padded);
+                raw.byte_slice(4, x_vals.len() * size_of::<f32>()).unwrap()
+            };
+            let w_buf = if aligned16 {
+                write_u16_buf(&dev, &w_bf16)
+            } else {
+                let mut padded = Vec::with_capacity(w_bf16.len() + 2);
+                padded.push(0u16);
+                padded.push(0u16);
+                padded.extend_from_slice(&w_bf16);
+                let raw = write_u16_buf(&dev, &padded);
+                raw.byte_slice(4, w_bf16.len() * size_of::<u16>()).unwrap()
+            };
+
+            let router_out = dev.buffer(rows * num_experts * size_of::<f32>()).unwrap();
+            let shared_gate_out = dev.buffer(rows * size_of::<f32>()).unwrap();
+            let x_half_out = with_x_half.then(|| {
+                if aligned16 {
+                    dev.buffer(rows * in_features * size_of::<u16>()).unwrap()
+                } else {
+                    let raw = dev
+                        .buffer(4 + rows * in_features * size_of::<u16>())
+                        .unwrap();
+                    raw.byte_slice(4, rows * in_features * size_of::<u16>())
+                        .unwrap()
+                }
+            });
+
+            let enc = dev.encode_plain().unwrap();
+            encode_bf16_router_shared_gate_f16x(
+                &enc,
+                rows,
+                num_experts,
+                in_features,
+                &x_buf,
+                &w_buf,
+                &router_out,
+                &shared_gate_out,
+                x_half_out.as_ref(),
+            )
+            .unwrap();
+            enc.finish().unwrap();
+
+            let got_router = router_out.read_f32().unwrap();
+            let got_shared = shared_gate_out.read_f32().unwrap();
+
+            for r in 0..rows {
+                let x_row = &x_vals[r * in_features..(r + 1) * in_features];
+                for c in 0..total_out {
+                    let w_row = &w_bf16[c * in_features..(c + 1) * in_features];
+                    let mut ref_sum = 0.0f64;
+                    for k in 0..in_features {
+                        ref_sum += f64::from(x_row[k]) * f64::from(bf16_bits_to_f32(w_row[k]));
+                    }
+                    let got = if c < num_experts {
+                        f64::from(got_router[r * num_experts + c])
+                    } else {
+                        f64::from(got_shared[r])
+                    };
+                    let err = (got - ref_sum).abs();
+                    let limit = TOLERANCE_ABS + TOLERANCE_REL * ref_sum.abs();
+                    assert!(
+                        err <= limit,
+                        "bf16_router_shared_gate mismatch (rows={rows}, E={num_experts}, K={in_features}, xh={with_x_half}, aligned16={aligned16}, r={r}, c={c}): got={got} ref={ref_sum} err={err} limit={limit}"
+                    );
+                }
+            }
+
+            if let Some(xh_buf) = &x_half_out {
+                let bytes = xh_buf
+                    .read_range(0, rows * in_features * size_of::<u16>())
+                    .unwrap();
+                for (i, chunk) in bytes.as_chunks::<2>().0.iter().enumerate() {
+                    let got = f16_bits_to_f32(u16::from_le_bytes(*chunk));
+                    let expected = x_vals[i].clamp(-65504.0, 65504.0);
+                    let err = (got - expected).abs();
+                    assert!(
+                        err <= 2e-3 + 2e-3 * expected.abs(),
+                        "bf16_router_shared_gate x_half mismatch (rows={rows}, E={num_experts}, K={in_features}, aligned16={aligned16}, idx={i}): got={got} expected={expected} err={err}"
+                    );
+                }
+            }
+        }
     }
 }

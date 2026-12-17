@@ -33,7 +33,10 @@ Pure Python 3.11+ standard library only.
 
 from __future__ import annotations
 
+import base64
+import json
 import math
+import re
 import struct
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
@@ -44,6 +47,7 @@ from ..quantize import bf16_u16_to_f32, f32_to_bf16_u16
 from ..reader import HeaderEntry, SourceHeader, read_payload, read_payload_range
 from . import (
     CONVERT_ROOT,
+    PRESERVE_SENSITIVE_TIERS,
     ConfigError,
     DiscoveredSources,
     ModelAdapter,
@@ -88,6 +92,11 @@ QWEN4_OPTIONAL_RUNTIME_FILES = (
     "tokenizer.json",
     "tokenizer_config.json",
     "chat_template.jinja",
+    "tiktoken.model",
+    "tokenization_qwen4.py",
+    "encoding_qwen4.py",
+    "processing_qwen4.py",
+    "qwen4_detector.py",
     "preprocessor_config.json",
     "processor_config.json",
     "video_preprocessor_config.json",
@@ -96,6 +105,220 @@ QWEN4_OPTIONAL_RUNTIME_FILES = (
     "vocab.json",
     "merges.txt",
 )
+
+# Default Qwen4 pre-tokenization pattern including Unicode combining marks `\p{M}`.
+DEFAULT_QWEN4_PRETOKENIZE_REGEX = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|"
+    r"\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+_GENERATION_TAG_RE = re.compile(
+    r"(?P<ltrim>[ \t\r\n]*\{%-|(?:\{%))\s*(?:end)?generation\s*(?P<rtrim>-%\}[ \t\r\n]*|%\})"
+)
+
+# Built-in pure-Jinja2 Qwen4 chat template (matches `crates/models/qwen4/src/chat.rs`
+# `DEFAULT_QWEN4_CHAT_TEMPLATE` byte-for-byte). Used as a fallback when a
+# `tiktoken.model`-only checkpoint provides neither `chat_template.jinja` nor
+# `tokenizer_config.json["chat_template"]`.
+DEFAULT_QWEN4_CHAT_TEMPLATE = r"""{%- macro render_content(content) -%}
+    {%- if content is string -%}
+        {{- content -}}
+    {%- elif content is iterable and content is not mapping -%}
+        {%- for item in content -%}
+            {%- if item is string -%}
+                {{- item -}}
+            {%- elif item.get('type') == 'text' -%}
+                {{- item.get('text', '') | default('', true) -}}
+            {%- elif item.get('type') in ('image', 'image_url') -%}
+                {{- '<|vision_start|><|image_pad|><|vision_end|>' -}}
+            {%- elif item.get('type') in ('video', 'video_url') -%}
+                {{- '<|vision_start|><|video_pad|><|vision_end|>' -}}
+            {%- elif item.get('type') in ('audio', 'audio_url') -%}
+                {{- '<|audio_start|><|audio_pad|><|audio_end|>' -}}
+            {%- else -%}
+                {{- raise_exception('Unexpected content part type ' ~ item.get('type') ~ '. Supported types are text, image, image_url, video, video_url, audio and audio_url.') -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- elif content is not none -%}
+        {{- content | tojson -}}
+    {%- endif -%}
+{%- endmacro -%}
+{%- macro render_reasoning(reasoning) -%}
+    {%- if reasoning is string -%}
+        {{- reasoning -}}
+    {%- elif reasoning is iterable and reasoning is not mapping -%}
+        {%- for item in reasoning -%}
+            {%- if item is string -%}
+                {{- item -}}
+            {%- elif item.get('type') in (none, 'text') -%}
+                {{- item.get('text', '') | default('', true) -}}
+            {%- else -%}
+                {{- item | tojson -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- elif reasoning is not none -%}
+        {{- reasoning | tojson -}}
+    {%- endif -%}
+{%- endmacro -%}
+{%- macro render_tools(tools) -%}
+    {{- '# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n' -}}
+    {%- for tool in tools -%}
+        {%- if tool is not mapping -%}
+            {{- raise_exception('Unexpected tool spec ' ~ tool ~ '. Expected a function schema dict.') -}}
+        {%- elif tool.get('type') == 'function' and 'function' in tool -%}
+            {{- tool | tojson -}}
+        {%- elif 'function' in tool -%}
+            {{- ({'type': 'function', 'function': tool['function']}) | tojson -}}
+        {%- else -%}
+            {{- ({'type': 'function', 'function': tool}) | tojson -}}
+        {%- endif -%}
+        {{- '\n' -}}
+    {%- endfor -%}
+    {{- '</tools>\n\nIf you choose to call a function, use exactly this format:\n' -}}
+    {{- '<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>' -}}
+{%- endmacro -%}
+{%- macro render_tool_calls(tool_calls) -%}
+    {%- for tool_call in tool_calls -%}
+        {%- if tool_call.function is mapping -%}
+            {%- set name = tool_call.function.get('name', '') -%}
+            {%- set arguments = tool_call.function.get('arguments') -%}
+        {%- else -%}
+            {%- set name = tool_call.get('name', '') -%}
+            {%- set arguments = tool_call.get('arguments') -%}
+        {%- endif -%}
+        {{- '<tool_call>\n<function=' ~ name ~ '>\n' -}}
+        {%- if arguments is mapping -%}
+            {%- for arg_name, arg_value in arguments | items -%}
+                {{- '<parameter=' ~ (arg_name if arg_name is string else arg_name | tojson) ~ '>\n' -}}
+                {{- arg_value if arg_value is string else arg_value | tojson -}}
+                {{- '\n</parameter>\n' -}}
+            {%- endfor -%}
+        {%- elif arguments is not none and (arguments is not string or (arguments | trim) != '') -%}
+            {{- raise_exception('Unexpected argument types. Expected dict.') -}}
+        {%- endif -%}
+        {{- '</function>\n</tool_call>' -}}
+    {%- endfor -%}
+{%- endmacro -%}
+{%- set enable_thinking = enable_thinking | default(none) -%}
+{%- if enable_thinking is not none and enable_thinking is not boolean -%}
+    {{- raise_exception('Unexpected enable_thinking ' ~ enable_thinking ~ '. Expected true, false or none.') -}}
+{%- endif -%}
+{%- set reasoning_effort = reasoning_effort | default(none) -%}
+{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}
+    {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported efforts are xhigh, high, low and off.') -}}
+{%- endif -%}
+{%- if enable_thinking is none -%}
+    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+{%- elif enable_thinking -%}
+    {%- if reasoning_effort == 'off' -%}
+        {{- raise_exception('Conflicting thinking settings: enable_thinking=true with reasoning_effort=off.') -}}
+    {%- endif -%}
+    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+{%- else -%}
+    {%- if reasoning_effort is not none and reasoning_effort != 'off' -%}
+        {{- raise_exception('Conflicting thinking settings: enable_thinking=false with reasoning_effort=' ~ reasoning_effort ~ '.') -}}
+    {%- endif -%}
+    {%- set effort = 'off' -%}
+{%- endif -%}
+{%- set preserve_thinking = preserve_thinking | default(true) -%}
+{%- if preserve_thinking is not none and preserve_thinking is not boolean -%}
+    {{- raise_exception('Unexpected preserve_thinking ' ~ preserve_thinking ~ '. Expected true, false or none.') -}}
+{%- endif -%}
+{%- set preserve_thinking = true if preserve_thinking is none else preserve_thinking -%}
+{{- '<|im_start|>system\n' + 'Reasoning effort is set to ' + effort + '.' -}}
+{%- if tools -%}
+    {{- '\n\n' -}}
+    {{- render_tools(tools) -}}
+{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- set order = namespace(messages=[], call_ids=[], pending=[], unresolved=false) -%}
+{%- for message in messages + [none] -%}
+    {%- if message is none or message.get('role') != 'tool' -%}
+        {%- if not order.unresolved -%}
+            {%- set order.pending = order.pending | sort(attribute='position') -%}
+        {%- endif -%}
+        {%- for item in order.pending -%}
+            {%- set order.messages = order.messages + [item.message] -%}
+        {%- endfor -%}
+        {%- set order.pending = [] -%}
+        {%- set order.unresolved = false -%}
+        {%- if message is not none -%}
+            {%- if message.get('role') == 'assistant' -%}
+                {%- set order.call_ids = [] -%}
+                {%- for call in message.get('tool_calls') or [] -%}
+                    {%- if call is mapping and call.get('id') is not none -%}
+                        {%- set order.call_ids = order.call_ids + [call.id | string] -%}
+                    {%- endif -%}
+                {%- endfor -%}
+            {%- endif -%}
+            {%- set order.messages = order.messages + [message] -%}
+        {%- endif -%}
+    {%- else -%}
+        {%- set content = message.get('content') -%}
+        {%- if content is iterable and content is not string and content is not mapping -%}
+            {%- for part in content -%}
+                {%- if part is not string and (part is not mapping or part.get('type') != 'text') -%}
+                    {%- set order.unresolved = true -%}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- elif content is not none and content is not string -%}
+            {%- set order.unresolved = true -%}
+        {%- endif -%}
+        {%- set cid = message.get('tool_call_id') -%}
+        {%- set match = namespace(position=none) -%}
+        {%- for call_id in order.call_ids -%}
+            {%- if cid is not none and call_id == (cid | string) and match.position is none -%}
+                {%- set match.position = loop.index0 -%}
+            {%- endif -%}
+        {%- endfor -%}
+        {%- if match.position is none -%}
+            {%- set order.unresolved = true -%}
+        {%- endif -%}
+        {%- set order.pending = order.pending + [{'position': match.position, 'message': message}] -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- set messages = order.messages -%}
+{%- set ns = namespace(last_user=-1) -%}
+{%- if not preserve_thinking -%}
+    {%- for message in messages -%}
+        {%- if message.get('role') == 'user' -%}
+            {%- set ns.last_user = loop.index0 -%}
+        {%- endif -%}
+    {%- endfor -%}
+{%- endif -%}
+{%- for message in messages -%}
+    {%- set role = 'system' if message.get('role') == 'developer' else message.get('role') -%}
+    {%- if role in ('system', 'user') -%}
+        {{- '<|im_start|>' + role + '\n' + render_content(message.get('content')) + '<|im_end|>\n' -}}
+    {%- elif role == 'assistant' -%}
+        {%- if not preserve_thinking and loop.index0 < ns.last_user -%}
+            {%- set reasoning = '' -%}
+        {%- elif 'reasoning_content' in message -%}
+            {%- set reasoning = render_reasoning(message['reasoning_content']) | trim -%}
+        {%- elif 'reasoning' in message -%}
+            {%- set reasoning = render_reasoning(message['reasoning']) | trim -%}
+        {%- else -%}
+            {%- set reasoning = '' -%}
+        {%- endif -%}
+        {%- set content = render_content(message.get('content')) | trim -%}
+        {{- '<|im_start|>assistant\n' -}}
+        {{- '<think>' + reasoning + '</think>' + content -}}
+        {%- if message.get('tool_calls') -%}
+            {{- render_tool_calls(message['tool_calls']) -}}
+        {%- endif -%}
+        {{- '<|im_end|>\n' -}}
+    {%- elif role == 'tool' -%}
+        {{- '<|im_start|>tool\n' + render_content(message.get('content')) + '\n<|im_end|>\n' -}}
+    {%- else -%}
+        {{- raise_exception('Unexpected message role ' ~ message.get('role') ~ '. Supported roles are system, developer, user, assistant and tool.') -}}
+    {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n' -}}
+    {{- '<think>' -}}
+    {%- if effort == 'off' -%}
+        {{- '</think>' -}}
+    {%- endif -%}
+{%- endif -%}"""
 
 # The 8 Qwen4 norm families stored as `w` for `(1 + w)` in raw HF / mlx-vlm
 # checkpoints. `linear_attn.norm.weight` is strictly excluded (always 1-centered).
@@ -181,15 +404,22 @@ def validate_qwen4_config(document: dict) -> None:
     linear_and_full_layers(text)
 
 
-def _sensitive_rules(bits: int | None) -> list[PrecisionRule]:
-    """Rules for Qwen4 boundary layers, QSA block indexer, GDN gates, and shared gate."""
+def _gates_rules(bits: int | None) -> list[PrecisionRule]:
+    """Rules for Qwen4 GDN gates, QSA block indexer, shared expert gate, and embeddings."""
     return [
         PrecisionRule("model.embed_tokens.weight", bits),
-        PrecisionRule("lm_head.weight", bits),
         PrecisionRule("model.layers.*.self_attn.indexer.index_qk_proj.weight", bits),
         PrecisionRule("model.layers.*.linear_attn.in_proj_a.weight", bits),
         PrecisionRule("model.layers.*.linear_attn.in_proj_b.weight", bits),
         PrecisionRule("model.layers.*.mlp.shared_expert_gate.weight", bits),
+    ]
+
+
+def _sensitive_rules(bits: int | None) -> list[PrecisionRule]:
+    """Rules for Qwen4 boundary layers, QSA block indexer, GDN gates, and shared gate."""
+    return [
+        *_gates_rules(bits),
+        PrecisionRule("lm_head.weight", bits),
     ]
 
 
@@ -266,6 +496,345 @@ def build_dynamic_preset_rules(
     return 8, tuple(_sensitive_rules(None))
 
 
+def build_preserve_sensitive_rules(tier: str) -> tuple[PrecisionRule, ...]:
+    """Return BF16 (`bits=None`) rules for a Qwen4 `--preserve-sensitive` tier."""
+    if tier == "gates":
+        return tuple(_gates_rules(None))
+    if tier == "sensitive":
+        return tuple([*_sensitive_rules(None), *_hyper_connection_rules(None)])
+    if tier == "trunk":
+        return tuple([*_gates_rules(None), *_trunk_rules(None)])
+    if tier == "non-expert":
+        return tuple(
+            [*_sensitive_rules(None), *_hyper_connection_rules(None), *_trunk_rules(None)]
+        )
+    raise ValueError(
+        f"unknown --preserve-sensitive tier '{tier}'; "
+        f"expected one of {', '.join(PRESERVE_SENSITIVE_TIERS)}"
+    )
+
+
+def strip_jinja_generation_tags(template: str) -> str:
+    """Remove HF `{% generation %}` / `{% endgeneration %}` extension tags for pure Jinja2."""
+    return _GENERATION_TAG_RE.sub("", template)
+
+
+def _bytes_to_unicode() -> tuple[str, ...]:
+    """Return the canonical 256-entry GPT-2 / Hugging Face ByteLevel unicode alphabet."""
+    direct = set(range(33, 127)) | set(range(161, 173)) | set(range(174, 256))
+    table = [""] * 256
+    extra = 0
+    for byte_val in range(256):
+        if byte_val in direct:
+            table[byte_val] = chr(byte_val)
+        else:
+            table[byte_val] = chr(256 + extra)
+            extra += 1
+    return tuple(table)
+
+
+def _parse_tiktoken_model(path: Path) -> list[tuple[bytes, int]]:
+    """Parse `<base64_token> <rank>` lines from a `tiktoken.model` file."""
+    entries: list[tuple[bytes, int]] = []
+    seen_bytes: set[bytes] = set()
+    seen_ranks: set[int] = set()
+    for lineno, raw_line in enumerate(
+        path.read_text(encoding="utf-8").splitlines(), start=1
+    ):
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) != 2:
+            raise Qwen4ConvertError(
+                f"{path.name}:{lineno}: expected '<base64> <rank>', got {raw_line!r}"
+            )
+        b64_token, rank_str = parts
+        try:
+            raw_bytes = base64.b64decode(b64_token, validate=True)
+        except Exception as exc:  # noqa: BLE001
+            raise Qwen4ConvertError(
+                f"{path.name}:{lineno}: invalid base64 token: {exc}"
+            ) from None
+        try:
+            rank = int(rank_str)
+        except ValueError:
+            raise Qwen4ConvertError(
+                f"{path.name}:{lineno}: invalid rank {rank_str!r}"
+            ) from None
+        if rank < 0:
+            raise Qwen4ConvertError(
+                f"{path.name}:{lineno}: rank must be non-negative, got {rank}"
+            )
+        if raw_bytes in seen_bytes or rank in seen_ranks:
+            raise Qwen4ConvertError(
+                f"{path.name}:{lineno}: duplicate tiktoken entry for rank {rank}"
+            )
+        seen_bytes.add(raw_bytes)
+        seen_ranks.add(rank)
+        entries.append((raw_bytes, rank))
+    if not entries:
+        raise Qwen4ConvertError(f"{path.name} holds no BPE entries")
+    entries.sort(key=lambda item: item[1])
+    return entries
+
+
+def _reconstruct_bpe_merges(
+    entries: list[tuple[bytes, int]], byte_to_char: tuple[str, ...]
+) -> list[list[str]]:
+    """Reconstruct ascending-rank binary BPE merges from a sorted tiktoken table.
+
+    For each multi-byte token of rank `r`, runs greedy lower-rank Tiktoken BPE
+    using only ranks `< r`. Emits `[left, right]` only when lower-rank BPE
+    yields exact 2 pieces; tokens collapsing to `!= 2` pieces (such as unmerged
+    CJK phrases) are retained in `model.vocab` and handled via `ignore_merges`.
+    """
+    bytes_to_rank: dict[bytes, int] = {raw: rank for raw, rank in entries}
+    single_bytes = tuple(bytes([b]) for b in range(256))
+    bl_cache: dict[bytes, str] = {
+        single_bytes[b]: byte_to_char[b] for b in range(256)
+    }
+
+    def _to_bl(raw: bytes) -> str:
+        cached = bl_cache.get(raw)
+        if cached is not None:
+            return cached
+        rendered = "".join(byte_to_char[b] for b in raw)
+        bl_cache[raw] = rendered
+        return rendered
+
+    merges: list[list[str]] = []
+    for raw, rank in entries:
+        length = len(raw)
+        if length < 2:
+            continue
+        if length == 2:
+            left = single_bytes[raw[0]]
+            right = single_bytes[raw[1]]
+            if left in bytes_to_rank and right in bytes_to_rank:
+                merges.append([byte_to_char[raw[0]], byte_to_char[raw[1]]])
+            continue
+
+        parts = [single_bytes[b] for b in raw]
+        while len(parts) > 2:
+            best_idx = -1
+            best_rank: int | None = None
+            for idx in range(len(parts) - 1):
+                cand_rank = bytes_to_rank.get(parts[idx] + parts[idx + 1])
+                if cand_rank is not None and (best_rank is None or cand_rank < best_rank):
+                    best_rank = cand_rank
+                    best_idx = idx
+            if best_idx < 0:
+                break
+            parts[best_idx] = parts[best_idx] + parts[best_idx + 1]
+            del parts[best_idx + 1]
+
+        if (
+            len(parts) == 2
+            and parts[0] in bytes_to_rank
+            and parts[1] in bytes_to_rank
+        ):
+            merges.append([_to_bl(parts[0]), _to_bl(parts[1])])
+
+    return merges
+
+
+def synthesize_qwen4_tokenizer_json(
+    tiktoken_path: Path,
+    tokenizer_config: dict,
+    *,
+    added_tokens_path: Path | None = None,
+) -> dict:
+    """Synthesize a pure-stdlib Hugging Face `tokenizer.json` from `tiktoken.model`."""
+    entries = _parse_tiktoken_model(tiktoken_path)
+    byte_to_char = _bytes_to_unicode()
+
+    vocab: dict[str, int] = {
+        "".join(byte_to_char[b] for b in raw): rank for raw, rank in entries
+    }
+    merges = _reconstruct_bpe_merges(entries, byte_to_char)
+
+    added_by_id: dict[int, dict] = {}
+    if added_tokens_path is not None and added_tokens_path.is_file():
+        extra_added = json.loads(added_tokens_path.read_text(encoding="utf-8"))
+        if isinstance(extra_added, dict):
+            for content, tok_id in extra_added.items():
+                if isinstance(content, str) and isinstance(tok_id, int) and not isinstance(tok_id, bool):
+                    added_by_id[tok_id] = {
+                        "id": tok_id,
+                        "content": content,
+                        "single_word": False,
+                        "lstrip": False,
+                        "rstrip": False,
+                        "normalized": False,
+                        "special": True,
+                    }
+
+    raw_decoder = tokenizer_config.get("added_tokens_decoder")
+    if isinstance(raw_decoder, dict):
+        for id_str, entry in raw_decoder.items():
+            if not isinstance(entry, dict):
+                continue
+            content = entry.get("content")
+            if not isinstance(content, str):
+                continue
+            try:
+                tok_id = int(id_str)
+            except (TypeError, ValueError):
+                continue
+            added_by_id[tok_id] = {
+                "id": tok_id,
+                "content": content,
+                "single_word": bool(entry.get("single_word", False)),
+                "lstrip": bool(entry.get("lstrip", False)),
+                "rstrip": bool(entry.get("rstrip", False)),
+                "normalized": bool(entry.get("normalized", False)),
+                "special": bool(entry.get("special", True)),
+            }
+
+    added_tokens = [added_by_id[tid] for tid in sorted(added_by_id)]
+
+    split_regex = tokenizer_config.get("pretokenize_regex")
+    if not isinstance(split_regex, str) or not split_regex:
+        split_regex = DEFAULT_QWEN4_PRETOKENIZE_REGEX
+
+    byte_level = {
+        "type": "ByteLevel",
+        "add_prefix_space": False,
+        "trim_offsets": False,
+        "use_regex": False,
+    }
+    return {
+        "version": "1.0",
+        "truncation": None,
+        "padding": None,
+        "added_tokens": added_tokens,
+        "normalizer": None,
+        "pre_tokenizer": {
+            "type": "Sequence",
+            "pretokenizers": [
+                {
+                    "type": "Split",
+                    "pattern": {"Regex": split_regex},
+                    "behavior": "Isolated",
+                    "invert": False,
+                },
+                dict(byte_level),
+            ],
+        },
+        "post_processor": dict(byte_level),
+        "decoder": dict(byte_level),
+        "model": {
+            "type": "BPE",
+            "dropout": None,
+            "unk_token": None,
+            "continuing_subword_prefix": None,
+            "end_of_word_suffix": None,
+            "fuse_unk": False,
+            "byte_fallback": False,
+            "ignore_merges": True,
+            "vocab": vocab,
+            "merges": merges,
+        },
+    }
+
+
+def postprocess_qwen4_runtime_files(
+    source: Path, out: Path, copied: tuple[str, ...]
+) -> tuple[str, ...]:
+    """Synthesize HF `tokenizer.json` and pure-Jinja2 template for `tiktoken.model`-only Qwen4 sources."""
+    if (out / "tokenizer.json").is_file() or (source / "tokenizer-compat").is_dir():
+        return copied
+    tiktoken_path = source / "tiktoken.model"
+    tok_cfg_path = out / "tokenizer_config.json"
+    if not (tiktoken_path.is_file() and tok_cfg_path.is_file()):
+        return copied
+
+    tok_cfg = json.loads(tok_cfg_path.read_text(encoding="utf-8"))
+    if not isinstance(tok_cfg, dict):
+        raise Qwen4ConvertError("tokenizer_config.json must be a JSON object")
+
+    added_tokens_path = source / "added_tokens.json"
+    tokenizer_doc = synthesize_qwen4_tokenizer_json(
+        tiktoken_path,
+        tok_cfg,
+        added_tokens_path=added_tokens_path if added_tokens_path.is_file() else None,
+    )
+    (out / "tokenizer.json").write_text(
+        json.dumps(tokenizer_doc, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    # Strip custom auto_map and switch to TokenizersBackend so MLX / HF loaders
+    # work without trust_remote_code=True.
+    updated_cfg = dict(tok_cfg)
+    updated_cfg.pop("auto_map", None)
+    updated_cfg["tokenizer_class"] = "TokenizersBackend"
+
+    template_text: str | None = None
+    raw_chat_template = updated_cfg.get("chat_template")
+    if isinstance(raw_chat_template, str):
+        cleaned = strip_jinja_generation_tags(raw_chat_template)
+        if cleaned.strip():
+            updated_cfg["chat_template"] = cleaned
+            template_text = cleaned
+        else:
+            updated_cfg.pop("chat_template", None)
+    elif isinstance(raw_chat_template, list):
+        cleaned_list = []
+        for item in raw_chat_template:
+            if isinstance(item, dict) and isinstance(item.get("template"), str):
+                cleaned_item = dict(item)
+                cleaned_item["template"] = strip_jinja_generation_tags(
+                    item["template"]
+                )
+                cleaned_list.append(cleaned_item)
+                if cleaned_item["template"].strip() and (
+                    template_text is None or item.get("name") == "default"
+                ):
+                    template_text = cleaned_item["template"]
+            else:
+                cleaned_list.append(item)
+        if template_text is not None:
+            updated_cfg["chat_template"] = cleaned_list
+        else:
+            updated_cfg.pop("chat_template", None)
+    elif raw_chat_template is None:
+        updated_cfg.pop("chat_template", None)
+
+    tok_cfg_path.write_text(
+        json.dumps(updated_cfg, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    emitted = list(copied)
+    if "tokenizer.json" not in emitted:
+        emitted.append("tokenizer.json")
+
+    jinja_path = out / "chat_template.jinja"
+    if jinja_path.is_file():
+        cleaned_jinja = strip_jinja_generation_tags(
+            jinja_path.read_text(encoding="utf-8")
+        )
+        if cleaned_jinja.strip():
+            jinja_path.write_text(cleaned_jinja, encoding="utf-8")
+            if "chat_template.jinja" not in emitted:
+                emitted.append("chat_template.jinja")
+            return tuple(emitted)
+
+    if template_text and template_text.strip():
+        jinja_path.write_text(template_text, encoding="utf-8")
+    else:
+        jinja_path.write_text(
+            DEFAULT_QWEN4_CHAT_TEMPLATE.rstrip("\n") + "\n",
+            encoding="utf-8",
+        )
+    if "chat_template.jinja" not in emitted:
+        emitted.append("chat_template.jinja")
+
+    return tuple(emitted)
+
+
 def build_qwen4_profile(
     config: dict,
     metadata: dict,
@@ -277,6 +846,7 @@ def build_qwen4_profile(
     speculator: dict | None,
     drafter: dict | None,
     mtp: dict | None,
+    preserve_sensitive: str | None = None,
 ) -> dict:
     """Build the model profile for a `qwen4_moe` / `qwen4_moe_text` checkpoint."""
     text = text_config_of(config)
@@ -313,6 +883,7 @@ def build_qwen4_profile(
         speculator=speculator,
         drafter=drafter,
         mtp=mtp,
+        preserve_sensitive=preserve_sensitive,
     )
     profile_doc["norm_weight_centering"] = "one_centered"
     vision = config.get("vision_config")
@@ -1180,9 +1751,11 @@ ADAPTER = ModelAdapter(
     quantized_classes=QWEN4_QUANTIZED_CLASSES,
     allows_manifest_exclude=True,
     build_dynamic_preset_rules=build_dynamic_preset_rules,
+    build_preserve_sensitive_rules=build_preserve_sensitive_rules,
     validate_config=validate_qwen4_config,
     build_profile=build_qwen4_profile,
     runtime_files_for_config=runtime_files_for_config,
+    postprocess_runtime_files=postprocess_qwen4_runtime_files,
     supports_hadamard=False,
     supports_awq=False,
     supports_mtp=False,

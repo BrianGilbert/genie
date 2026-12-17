@@ -28,6 +28,19 @@ pub const DEFAULT_DECODE_SHARE: f64 = 0.5;
 /// and scheduling overhead while still amortizing KV scans when `ms/row` is fast.
 pub const DEFAULT_DECODE_GAP_TARGET_MS: f64 = 150.0;
 
+/// Cold-start floor (in ms) for the contended prefill chunk duration at long KV
+/// (`kv_tokens >= SHORT_KV_MAX_TOKENS`) before decode rounds are observed.
+/// Once decode rounds are measured via [`PrefillLatencyTracker::observe_decode_round_ms`],
+/// the long-KV gap target scales dynamically as
+/// `LONG_KV_CONTENDED_DECODE_ROUND_MULTIPLIER * ewma_decode_round_ms`, clamped to
+/// `[floor_ms, decode_gap_target_ms]`.
+pub const LONG_KV_CONTENDED_DECODE_GAP_MS: f64 = 65.0;
+
+/// Target ratio of one long-KV contended prefill chunk to one measured decode round
+/// (`3.0x` decode round time keeps amortized ITL overhead bounded across Apple Silicon
+/// SKUs and weight precisions without pinning slower devices to the minimum row floor).
+pub const LONG_KV_CONTENDED_DECODE_ROUND_MULTIPLIER: f64 = 3.0;
+
 /// Upper bound on accumulated decode time debt (in ms) so outlier pauses never
 /// create unbounded decode bursts.
 pub const MAX_DECODE_DEBT_MS: f64 = 2_000.0;
@@ -100,8 +113,11 @@ pub struct PrefillLatencyTracker {
     ewma_long_kv_ms_per_row: Option<f64>,
     ewma_long_kv_tokens: Option<f64>,
     ewma_kv_slope_ms_per_row_per_k: Option<f64>,
+    ewma_decode_round_ms: Option<f64>,
     decode_gap_target_ms: f64,
+    long_kv_decode_gap_target_ms: Option<f64>,
     min_contended_rows: usize,
+    long_kv_min_contended_rows: Option<usize>,
 }
 
 impl Default for PrefillLatencyTracker {
@@ -124,8 +140,11 @@ impl PrefillLatencyTracker {
             ewma_long_kv_ms_per_row: None,
             ewma_long_kv_tokens: None,
             ewma_kv_slope_ms_per_row_per_k: None,
+            ewma_decode_round_ms: None,
             decode_gap_target_ms: target,
+            long_kv_decode_gap_target_ms: None,
             min_contended_rows: MIN_CONTENDED_CHUNK_ROWS,
+            long_kv_min_contended_rows: None,
         }
     }
 
@@ -137,6 +156,65 @@ impl PrefillLatencyTracker {
         self.min_contended_rows =
             min_rows.clamp(MIN_CONTENDED_CHUNK_ROWS, MAX_CONTENDED_CHUNK_ROWS);
         self
+    }
+
+    /// Override the contended decode-gap target (in ms) specifically at long KV
+    /// (`kv_tokens >= SHORT_KV_MAX_TOKENS`) so long-context prefills never stall
+    /// co-running decode lanes for hundreds of milliseconds while preserving
+    /// short-context chunk amortization.
+    pub fn with_long_kv_decode_gap_target_ms(mut self, target_ms: f64) -> Self {
+        if target_ms.is_finite() && target_ms > 0.0 {
+            self.long_kv_decode_gap_target_ms = Some(target_ms);
+        }
+        self
+    }
+
+    /// Override the minimum contended prefill chunk floor specifically at long KV
+    /// (`kv_tokens >= SHORT_KV_MAX_TOKENS`), for example `256` rows (`4 x BM=64`
+    /// dense tiles) so long-KV chunks stay within the tighter decode-gap target.
+    pub fn with_long_kv_min_contended_rows(mut self, min_rows: usize) -> Self {
+        self.long_kv_min_contended_rows =
+            Some(min_rows.clamp(MIN_CONTENDED_CHUNK_ROWS, MAX_CONTENDED_CHUNK_ROWS));
+        self
+    }
+
+    /// Record one completed decode round's wall-clock duration (in ms) so the
+    /// long-KV contended prefill gap target adapts to live hardware decode
+    /// cadence across Apple Silicon tiers and quantization precisions.
+    pub fn observe_decode_round_ms(&mut self, round_ms: f64) {
+        if !round_ms.is_finite() || round_ms <= 0.0 {
+            return;
+        }
+        self.ewma_decode_round_ms = Some(match self.ewma_decode_round_ms {
+            None => round_ms,
+            Some(prev) => EWMA_ALPHA_DOWN * round_ms + (1.0 - EWMA_ALPHA_DOWN) * prev,
+        });
+    }
+
+    fn gap_target_for_kv(&self, kv_tokens: usize) -> f64 {
+        if kv_tokens >= SHORT_KV_MAX_TOKENS {
+            let Some(floor_ms) = self.long_kv_decode_gap_target_ms else {
+                return self.decode_gap_target_ms;
+            };
+            let upper_ms = self.decode_gap_target_ms.max(floor_ms);
+            match self.ewma_decode_round_ms {
+                Some(round_ms) => {
+                    (round_ms * LONG_KV_CONTENDED_DECODE_ROUND_MULTIPLIER).clamp(floor_ms, upper_ms)
+                }
+                None => floor_ms,
+            }
+        } else {
+            self.decode_gap_target_ms
+        }
+    }
+
+    fn min_contended_rows_for_kv(&self, kv_tokens: usize) -> usize {
+        if kv_tokens >= SHORT_KV_MAX_TOKENS {
+            self.long_kv_min_contended_rows
+                .unwrap_or(self.min_contended_rows)
+        } else {
+            self.min_contended_rows
+        }
     }
 
     /// Asymmetric EWMA update: recovers smoothly when latency improves, adapts
@@ -177,7 +255,7 @@ impl PrefillLatencyTracker {
         if !sample.is_finite() || sample <= 0.0 {
             return;
         }
-        let exceeded_budget = elapsed_ms > self.decode_gap_target_ms;
+        let exceeded_budget = elapsed_ms > self.gap_target_for_kv(kv_tokens);
         if kv_tokens < SHORT_KV_MAX_TOKENS {
             self.ewma_ms_per_row = Some(Self::update_ewma(
                 self.ewma_ms_per_row,
@@ -257,14 +335,19 @@ impl PrefillLatencyTracker {
     }
 
     /// Convert a predicted `ms_per_row` cost into the largest
-    /// [`CHUNK_ALIGNMENT_ROWS`]-aligned row count fitting `decode_gap_target_ms`,
+    /// [`CHUNK_ALIGNMENT_ROWS`]-aligned row count fitting `target_ms`,
     /// bounded by `[min_rows.min(max_rows), max_rows]`.
-    fn aligned_budget_rows(&self, ms_per_row: f64, min_rows: usize, max_rows: usize) -> usize {
+    fn aligned_budget_rows_for_target(
+        target_ms: f64,
+        ms_per_row: f64,
+        min_rows: usize,
+        max_rows: usize,
+    ) -> usize {
         if max_rows == 0 {
             return 0;
         }
         let floor = min_rows.min(max_rows);
-        let raw_budget = (self.decode_gap_target_ms / ms_per_row).floor();
+        let raw_budget = (target_ms / ms_per_row).floor();
         if !raw_budget.is_finite() || raw_budget <= 0.0 {
             return floor;
         }
@@ -287,7 +370,12 @@ impl PrefillLatencyTracker {
         let Some(ms_per_row) = self.ewma_ms_per_row else {
             return max_rows;
         };
-        self.aligned_budget_rows(ms_per_row, MIN_INTERLEAVED_CHUNK_ROWS, max_rows)
+        Self::aligned_budget_rows_for_target(
+            self.decode_gap_target_ms,
+            ms_per_row,
+            MIN_INTERLEAVED_CHUNK_ROWS,
+            max_rows,
+        )
     }
 
     /// Compute a KV-length-aware interleaved prefill chunk limit at `kv_tokens`
@@ -296,8 +384,8 @@ impl PrefillLatencyTracker {
     /// - For `kv_tokens < SHORT_KV_MAX_TOKENS` (`16K`), delegates directly to
     ///   [`Self::interleaved_chunk_limit`].
     /// - For `kv_tokens >= SHORT_KV_MAX_TOKENS`, sizes rows to the largest
-    ///   `CHUNK_ALIGNMENT_ROWS` multiple fitting `decode_gap_target_ms` using
-    ///   [`Self::predicted_ms_per_row`], floored only at
+    ///   `CHUNK_ALIGNMENT_ROWS` multiple fitting `gap_target_for_kv(kv_tokens)`
+    ///   using [`Self::predicted_ms_per_row`], floored only at
     ///   [`MIN_INTERLEAVED_CHUNK_ROWS`] (`64`). Fast hardware automatically
     ///   scales up to `max_rows` for KV-scan amortization without forcing slow
     ///   long-KV chunks into multi-hundred-millisecond decode stalls.
@@ -313,18 +401,23 @@ impl PrefillLatencyTracker {
             return max_rows;
         };
         let min_rows = kv_interleaved_floor_rows(kv_tokens, max_rows);
-        self.aligned_budget_rows(ms_per_row, min_rows, max_rows)
+        Self::aligned_budget_rows_for_target(
+            self.gap_target_for_kv(kv_tokens),
+            ms_per_row,
+            min_rows,
+            max_rows,
+        )
     }
 
-    /// Compute contended prefill chunk rows targeting `decode_gap_target_ms`
+    /// Compute contended prefill chunk rows targeting `gap_target_for_kv(kv_tokens)`
     /// from online measured `ms/row`, bounded by
-    /// `[MIN_CONTENDED_CHUNK_ROWS.min(ceiling), min(max_chunk_rows, MAX_CONTENDED_CHUNK_ROWS)]`.
+    /// `[min_contended_rows_for_kv.min(ceiling), min(max_chunk_rows, MAX_CONTENDED_CHUNK_ROWS)]`.
     ///
     /// Before the first prefill observation, starts conservatively at
     /// [`UNCALIBRATED_CONTENDED_CHUNK_ROWS`] (`256`, capped by `ceiling`) so an
     /// uncalibrated first chunk does not stall concurrent decode lanes. Once
     /// calibrated, `min_unit_rows` never overrides the measured latency budget
-    /// into exceeding `decode_gap_target_ms`.
+    /// into exceeding `gap_target_for_kv(kv_tokens)`.
     pub fn contended_chunk_rows(
         &self,
         remaining_rows: usize,
@@ -336,7 +429,7 @@ impl PrefillLatencyTracker {
             return 0;
         }
         let ceiling = max_chunk_rows.clamp(1, MAX_CONTENDED_CHUNK_ROWS);
-        let hard_floor = self.min_contended_rows.min(ceiling);
+        let hard_floor = self.min_contended_rows_for_kv(kv_tokens).min(ceiling);
         let rows = match self.predicted_ms_per_row(kv_tokens) {
             None => {
                 let uncalibrated = UNCALIBRATED_CONTENDED_CHUNK_ROWS.min(ceiling);
@@ -346,7 +439,12 @@ impl PrefillLatencyTracker {
                     uncalibrated.max(hard_floor)
                 }
             }
-            Some(ms_per_row) => self.aligned_budget_rows(ms_per_row, hard_floor, ceiling),
+            Some(ms_per_row) => Self::aligned_budget_rows_for_target(
+                self.gap_target_for_kv(kv_tokens),
+                ms_per_row,
+                hard_floor,
+                ceiling,
+            ),
         };
         remaining_rows.min(rows)
     }
@@ -1351,6 +1449,63 @@ mod tests {
         assert_eq!(
             &bg.as_ready_or_empty().tokens()[4_094..],
             &[4_095, 4_096, 801, 802]
+        );
+    }
+
+    #[test]
+    fn long_kv_contended_override_uses_65ms_gap_and_256_floor_without_altering_short_kv() {
+        let mut tracker = PrefillLatencyTracker::new(500.0)
+            .with_min_contended_rows(512)
+            .with_long_kv_decode_gap_target_ms(LONG_KV_CONTENDED_DECODE_GAP_MS)
+            .with_long_kv_min_contended_rows(256);
+
+        // Short-KV observation (`0.25 ms/row` at kv=4,096): keeps 500 ms target and 512 floor.
+        tracker.observe_at_kv(512, 4_096, 128.0);
+        assert_eq!(
+            plan_contended_prefill_chunk_rows(&tracker, 4_096, 8_192, None, None, 512, 2_048, true),
+            1_984
+        );
+
+        // Long-KV observation (`0.35 ms/row` at kv=70,016): `65 / 0.35 = 185` -> floored to 256
+        // rows (`~89.6 ms` instead of 512 rows = `~179 ms`).
+        tracker.observe_at_kv(256, 70_016, 89.6);
+        assert_eq!(
+            plan_contended_prefill_chunk_rows(
+                &tracker, 70_016, 74_112, None, None, 256, 2_048, true
+            ),
+            256
+        );
+
+        // Faster long-KV (`0.15 ms/row`): `65 / 0.15 = 433` -> 384 rows (`~57.6 ms`).
+        let mut fast_long = PrefillLatencyTracker::new(500.0)
+            .with_min_contended_rows(512)
+            .with_long_kv_decode_gap_target_ms(LONG_KV_CONTENDED_DECODE_GAP_MS)
+            .with_long_kv_min_contended_rows(256);
+        fast_long.observe_at_kv(512, 70_016, 76.8);
+        assert_eq!(
+            plan_contended_prefill_chunk_rows(
+                &fast_long, 70_016, 74_112, None, None, 256, 2_048, true
+            ),
+            384
+        );
+
+        // Uncontended long-KV prefill keeps full 2,048-row chunk throughput.
+        assert_eq!(
+            plan_contended_prefill_chunk_rows(
+                &tracker, 70_016, 74_112, None, None, 256, 2_048, false
+            ),
+            2_048
+        );
+
+        // Hardware-sensed scaling: slower decode rounds (`45 ms` on wider/higher-bit SKUs)
+        // scale the long-KV gap target to `3 * 45 = 135 ms` (`135 / 0.35 = 385` -> 384 rows)
+        // instead of pinning slower hardware to the 256-row floor.
+        tracker.observe_decode_round_ms(45.0);
+        assert_eq!(
+            plan_contended_prefill_chunk_rows(
+                &tracker, 70_016, 74_112, None, None, 256, 2_048, true
+            ),
+            384
         );
     }
 }

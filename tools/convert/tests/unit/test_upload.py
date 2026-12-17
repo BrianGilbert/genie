@@ -18,6 +18,7 @@ from convert.convert.drive import convert_model
 from convert.convert.upload import (
     UploadError,
     ensure_model_card,
+    redact_token,
     render_model_card,
     resolve_hf_token,
     upload_model_dir,
@@ -457,6 +458,268 @@ class UploadFlowAndSafetyTest(unittest.TestCase):
         self.assertEqual(args.hf_token, "tok")
         self.assertTrue(args.upload_private)
         self.assertEqual(args.upload_commit_message, "msg")
+
+    def test_convert_always_emits_readme_without_upload_repo(self):
+        out = self.tmp / "out_local_readme"
+        convert_model(
+            self.source,
+            out,
+            preset="q4-dynamic",
+            preserve_sensitive="gates",
+            quantize_backend="stdlib",
+        )
+        readme = out / "README.md"
+        self.assertTrue(readme.is_file(), "convert_model must always emit README.md")
+        card = readme.read_text(encoding="utf-8")
+        self.assertIn("q4-dynamic", card)
+        self.assertIn("gates", card)
+        self.assertIn("genie serve --model <model-dir>", card)
+        self.assertNotIn(str(self.tmp), card)
+
+    def test_standalone_upload_subcommand_validates_updates_readme_and_uploads(self):
+        out = self.tmp / "out_standalone_upload"
+        convert_model(self.source, out, preset="q4-dynamic", quantize_backend="stdlib")
+        self.assertTrue((out / "README.md").is_file())
+        self.assertIn("--model <model-dir>", (out / "README.md").read_text(encoding="utf-8"))
+
+        secret = "hf_AbCdEfGhIjKlMnOpQrStUvWxYz123456"
+        fake_api = mock.MagicMock()
+        fake_resp = mock.MagicMock()
+        fake_resp.commit_url = "https://huggingface.co/gpustack/test-model/commit/deadbeef"
+        fake_api.upload_folder.return_value = fake_resp
+        fake_hub = mock.MagicMock()
+        fake_hub.HfApi.return_value = fake_api
+
+        real_import = __import__("importlib").import_module
+
+        def _fake_import(name):
+            if name == "huggingface_hub":
+                return fake_hub
+            return real_import(name)
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch("convert.convert.upload.importlib.import_module", side_effect=_fake_import),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = main(
+                [
+                    "upload",
+                    "--out",
+                    str(out),
+                    "--upload-repo",
+                    "gpustack/test-model",
+                    "--upload-collection",
+                    "gpustack/genie",
+                    "--private",
+                    "--hf-token",
+                    secret,
+                ]
+            )
+
+        self.assertEqual(code, 0, stderr.getvalue())
+        fake_hub.HfApi.assert_called_once_with(token=secret)
+        fake_api.create_repo.assert_called_once_with(
+            repo_id="gpustack/test-model",
+            repo_type="model",
+            exist_ok=True,
+            private=True,
+        )
+        fake_api.upload_folder.assert_called_once()
+        fake_api.add_collection_item.assert_called_once_with(
+            collection_slug="gpustack/genie",
+            item_id="gpustack/test-model",
+            item_type="model",
+            exists_ok=True,
+        )
+        # Placeholder README.md was specialized to the target repo ID.
+        card = (out / "README.md").read_text(encoding="utf-8")
+        self.assertIn("genie serve --model-hf gpustack/test-model", card)
+        self.assertNotIn(secret, card)
+        self.assertNotIn(secret, stdout.getvalue())
+        self.assertNotIn(secret, stderr.getvalue())
+
+        # Corrupt output is refused by standalone upload before touching Hub.
+        index_path = out / "index.json"
+        doc = json.loads(index_path.read_text(encoding="utf-8"))
+        doc["metadata"]["total_size"] = 1
+        index_path.write_text(json.dumps(doc), encoding="utf-8")
+        fake_hub.reset_mock()
+        err2 = io.StringIO()
+        with (
+            mock.patch("convert.convert.upload.importlib.import_module", side_effect=_fake_import),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(err2),
+        ):
+            code2 = main(
+                [
+                    "upload",
+                    "--out",
+                    str(out),
+                    "--upload-repo",
+                    "gpustack/test-model",
+                ]
+            )
+        self.assertEqual(code2, 1)
+        self.assertIn("failed validation", err2.getvalue())
+        fake_hub.HfApi.assert_not_called()
+
+    def test_redact_token_scrubs_arbitrary_hf_token_substrings(self):
+        leaked = "401 Unauthorized for token hf_AbCdEfGhIjKlMnOpQrStUvWxYz123456 on hub"
+        self.assertEqual(
+            redact_token(leaked, None),
+            "401 Unauthorized for token [REDACTED] on hub",
+        )
+        both = "explicit=custom_secret_val and env=hf_0123456789abcdef0123"
+        self.assertEqual(
+            redact_token(both, "custom_secret_val"),
+            "explicit=[REDACTED] and env=[REDACTED]",
+        )
+        # Short strings are not falsely scrubbed.
+        self.assertEqual(redact_token("prefix hf_short123 ok", None), "prefix hf_short123 ok")
+
+    def test_source_repo_and_speculator_source_repo_populate_base_model_links(self):
+        spec_dir = _build_speculator_dir(self.tmp / "spec_local")
+        out = self.tmp / "out_local_with_source_repo"
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = main(
+                [
+                    "convert",
+                    "--source",
+                    str(self.source),
+                    "--out",
+                    str(out),
+                    "--preset",
+                    "q4-dynamic",
+                    "--speculator",
+                    str(spec_dir),
+                    "--source-repo",
+                    "Blackfrost-AI/Cyber-Frost-35B",
+                    "--speculator-source-repo",
+                    "Blackfrost-AI/Cyber-Frost-35B-DFlash2",
+                ]
+            )
+        self.assertEqual(code, 0, stderr.getvalue())
+        card = (out / "README.md").read_text(encoding="utf-8")
+        self.assertIn("base_model:\n  - Blackfrost-AI/Cyber-Frost-35B\n  - Blackfrost-AI/Cyber-Frost-35B-DFlash2", card)
+        self.assertIn("base_model_relation: quantized", card)
+        self.assertIn(
+            "[Blackfrost-AI/Cyber-Frost-35B](https://huggingface.co/Blackfrost-AI/Cyber-Frost-35B)",
+            card,
+        )
+        self.assertIn(
+            "[Blackfrost-AI/Cyber-Frost-35B-DFlash2](https://huggingface.co/Blackfrost-AI/Cyber-Frost-35B-DFlash2)",
+            card,
+        )
+        profile = json.loads((out / "profile.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            profile["speculator"]["source"], "Blackfrost-AI/Cyber-Frost-35B-DFlash2"
+        )
+
+        # --speculator-source-repo without --speculator / --bundle-drafter is refused.
+        out_bad = self.tmp / "out_bad_spec_source"
+        err2 = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err2):
+            code2 = main(
+                [
+                    "convert",
+                    "--source",
+                    str(self.source),
+                    "--out",
+                    str(out_bad),
+                    "--preset",
+                    "q4",
+                    "--speculator-source-repo",
+                    "Blackfrost-AI/Cyber-Frost-35B-DFlash2",
+                ]
+            )
+        self.assertEqual(code2, 1)
+        self.assertIn("--speculator-source-repo requires", err2.getvalue())
+
+    def test_speculator_source_repo_does_not_clobber_bundle_drafter_source(self):
+        spec_dir = _build_speculator_dir(self.tmp / "spec_primary")
+        drafter_dir = _build_speculator_dir(self.tmp / "Local-DFlash2-Drafter")
+        out = self.tmp / "out_both_spec_and_drafter"
+        convert_model(
+            self.source,
+            out,
+            preset="q4-dynamic",
+            speculator=spec_dir,
+            bundle_drafter=drafter_dir,
+            speculator_source_repo="org/Primary-Speculator",
+            quantize_backend="stdlib",
+        )
+        profile = json.loads((out / "profile.json").read_text(encoding="utf-8"))
+        index = json.loads((out / "index.json").read_text(encoding="utf-8"))
+        self.assertEqual(profile["speculator"]["source"], "org/Primary-Speculator")
+        self.assertEqual(profile["drafter"]["source"], "Local-DFlash2-Drafter")
+        self.assertEqual(index["metadata"]["drafter"]["source"], "Local-DFlash2-Drafter")
+
+    def test_prepare_model_card_raises_upload_error_on_malformed_json(self):
+        from convert.convert.upload import _prepare_model_card_for_upload
+
+        out = self.tmp / "out_malformed_profile"
+        convert_model(self.source, out, preset="q4", quantize_backend="stdlib")
+        (out / "README.md").unlink()
+        (out / "profile.json").write_text("{not valid json", encoding="utf-8")
+
+        with self.assertRaises(UploadError) as caught:
+            _prepare_model_card_for_upload(out, "org/model-q4")
+        self.assertIn("profile.json is unreadable", str(caught.exception))
+
+        fake_hub = mock.MagicMock()
+        with mock.patch("convert.convert.upload.importlib.import_module", return_value=fake_hub):
+            with self.assertRaises(UploadError) as caught_upload:
+                upload_model_dir(out, "org/model-q4", token="hf_secret_123")
+        self.assertIn("profile.json is unreadable", str(caught_upload.exception))
+        fake_hub.HfApi.assert_not_called()
+
+    def test_awq_method_and_preserve_sensitive_fallback_in_model_card(self):
+        from convert.convert.awq import AwqPlan
+        from convert.convert.upload import _prepare_model_card_for_upload
+
+        out = self.tmp / "out_awq_card"
+        norm_key = "model.language_model.layers.0.input_layernorm.weight"
+        proj_key = "model.language_model.layers.0.linear_attn.in_proj_qkv.weight"
+        scales = tuple(2.0 if i < 8 else 0.8 for i in range(64))
+        plan = AwqPlan(
+            norm_scales={norm_key: scales},
+            weight_scales={proj_key: scales},
+            summary={"groups_calibrated": 1, "mean_alpha": 0.5},
+        )
+        convert_model(
+            self.source,
+            out,
+            preset="q4-dynamic",
+            method="awq",
+            awq_plan=plan,
+            preserve_sensitive="gates",
+            quantize_backend="stdlib",
+        )
+        profile_path = out / "profile.json"
+        profile_doc = json.loads(profile_path.read_text(encoding="utf-8"))
+        self.assertEqual(profile_doc["method"], "awq")
+
+        # Legacy/partial profile_doc dict missing preserve_sensitive falls back to index.json metadata.
+        del profile_doc["preserve_sensitive"]
+        profile_path.write_text(json.dumps(profile_doc), encoding="utf-8")
+        (out / "README.md").unlink()
+        _prepare_model_card_for_upload(out, "org/model-awq")
+        card = (out / "README.md").read_text(encoding="utf-8")
+        self.assertIn("awq", card.lower())
+        self.assertNotIn("**Method:** `rtn`", card)
+        self.assertIn("gates", card)
+
+        # profile_doc == null (None) also falls back cleanly to index.json metadata and default method.
+        profile_path.write_text("null", encoding="utf-8")
+        (out / "README.md").unlink()
+        _prepare_model_card_for_upload(out, "org/model-awq")
+        card_null = (out / "README.md").read_text(encoding="utf-8")
+        self.assertIn("gates", card_null)
 
 
 if __name__ == "__main__":

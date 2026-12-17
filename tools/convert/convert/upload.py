@@ -17,7 +17,9 @@ Raw tokens are never printed, logged, or written to any output file.
 from __future__ import annotations
 
 import importlib
+import json
 import os
+import re
 from pathlib import Path
 
 from .models import QWEN3_5, resolve_model_adapter_by_type
@@ -26,6 +28,8 @@ from .validate import validate_output
 HF_TOKEN_ENV_VARS = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")
 MODEL_CARD_NAME = "README.md"
 _GIB = 1024 ** 3
+_HF_TOKEN_RE = re.compile(r"hf_[A-Za-z0-9]{16,}")
+_AUTO_TITLE_RE = re.compile(r"^# .+ \(MLX [0-9]+-bit(?: dynamic)?\)$", re.MULTILINE)
 
 
 class UploadError(Exception):
@@ -116,11 +120,12 @@ def resolve_hf_token(explicit_token: str | None = None) -> str | None:
     return None
 
 
-def redact_token(message: str, token: str | None) -> str:
-    """Ensure a raw secret token never appears in any error or log string."""
-    if token and token in message:
-        return message.replace(token, "[REDACTED]")
-    return message
+def redact_token(message: str, token: str | None = None) -> str:
+    """Ensure raw secret tokens never appear in any error or log string."""
+    redacted = message
+    if token and token in redacted:
+        redacted = redacted.replace(token, "[REDACTED]")
+    return _HF_TOKEN_RE.sub("[REDACTED]", redacted)
 
 
 def default_commit_message(
@@ -233,6 +238,7 @@ def render_model_card(
     quantization: dict,
     method: str,
     preset: str | None = None,
+    preserve_sensitive: str | None = None,
     speculator: dict | None = None,
     repo_id: str | None = None,
     source_license: str | None = None,
@@ -352,6 +358,8 @@ def render_model_card(
     detail_parts: list[str] = [f"`{quant_label}`"]
     if preset:
         detail_parts.append(f"preset `{preset}`")
+    if preserve_sensitive:
+        detail_parts.append(f"preserve-sensitive `{preserve_sensitive}`")
     size_str = _format_weight_size(total_size)
     if size_str:
         detail_parts.append(size_str)
@@ -461,6 +469,7 @@ def ensure_model_card(
     quantization: dict,
     method: str,
     preset: str | None = None,
+    preserve_sensitive: str | None = None,
     speculator: dict | None = None,
     repo_id: str | None = None,
     source_license: str | None = None,
@@ -481,6 +490,7 @@ def ensure_model_card(
         quantization=quantization,
         method=method,
         preset=preset,
+        preserve_sensitive=preserve_sensitive,
         speculator=speculator,
         repo_id=repo_id,
         source_license=source_license,
@@ -494,6 +504,73 @@ def ensure_model_card(
     )
     readme.write_text(body, encoding="utf-8")
     return True
+
+
+def _prepare_model_card_for_upload(out: Path, repo_id: str) -> None:
+    """Ensure `<out>/README.md` exists and specializes placeholder CLI flags to `repo_id`."""
+    readme = out / MODEL_CARD_NAME
+    if readme.is_file():
+        text = readme.read_text(encoding="utf-8")
+        if "--model <model-dir>" in text:
+            updated = text.replace("--model <model-dir>", f"--model-hf {repo_id}")
+            updated = _AUTO_TITLE_RE.sub(f"# {repo_id}", updated, count=1)
+            if updated != text:
+                readme.write_text(updated, encoding="utf-8")
+        return
+
+    index_path = out / "index.json"
+    profile_path = out / "profile.json"
+    config_path = out / "config.json"
+
+    def _load_optional_json(path: Path):
+        if not path.is_file():
+            return {}
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise UploadError(f"{path.name} is unreadable: {exc}") from None
+
+    index_doc = _load_optional_json(index_path)
+    profile_doc = _load_optional_json(profile_path)
+    config_doc = _load_optional_json(config_path)
+    raw_meta = index_doc.get("metadata", {}) if isinstance(index_doc, dict) else {}
+    meta = raw_meta if isinstance(raw_meta, dict) else {}
+    quant = meta.get("quantization") if isinstance(meta.get("quantization"), dict) else {}
+    source_shards = meta.get("source_shards")
+    shard_count = len(source_shards) if isinstance(source_shards, dict) else None
+    method = (
+        profile_doc.get("method")
+        if isinstance(profile_doc, dict) and isinstance(profile_doc.get("method"), str) and profile_doc.get("method")
+        else "rtn"
+    )
+    preserve_sensitive = (
+        profile_doc.get("preserve_sensitive")
+        if isinstance(profile_doc, dict)
+        else None
+    )
+    if preserve_sensitive is None:
+        preserve_sensitive = meta.get("preserve_sensitive")
+    ensure_model_card(
+        out,
+        source_label=out.name,
+        quantization=quant,
+        method=method,
+        preserve_sensitive=preserve_sensitive,
+        speculator=(
+            profile_doc.get("speculator") or profile_doc.get("drafter")
+            if isinstance(profile_doc, dict)
+            else None
+        ),
+        repo_id=repo_id,
+        model_type=(
+            config_doc.get("model_type") if isinstance(config_doc, dict) else None
+        ),
+        is_vlm=isinstance(config_doc.get("vision_config"), dict)
+        if isinstance(config_doc, dict)
+        else False,
+        total_size=meta.get("total_size") if isinstance(meta, dict) else None,
+        shard_count=shard_count,
+    )
 
 
 def upload_model_dir(
@@ -539,6 +616,7 @@ def upload_model_dir(
 
     resolved_token = resolve_hf_token(token)
     msg = (commit_message or "").strip() or "Upload Genie quantized checkpoint"
+    _prepare_model_card_for_upload(out, validated_repo)
 
     try:
         api = hf_hub.HfApi(token=resolved_token)
