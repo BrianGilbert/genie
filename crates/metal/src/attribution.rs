@@ -112,6 +112,9 @@ impl KernelFamily {
             | "q4_matmul_mma_half"
             | "q4_matmul_mma_half_wide"
             | "q4_matmul_mma_half_wide_bf16"
+            | "q8_matmul_mma_half_wide"
+            | "q8_matmul_mma_half_wide_bf16"
+            | "q8_dequant_f16_tiled"
             | "mma_f32_to_f16"
             | "q4_matmul_tensor"
             | "q4_matmul_tensor_bf16"
@@ -148,6 +151,10 @@ impl KernelFamily {
             | "hc_up_gated_mix_q4_g64_m16"
             | "q5_matmul_tensor"
             | "q5_matmul_tensor_m64"
+            | "q5_matmul_tensor_w5a8"
+            | "q5_matmul_tensor_w5a8_bf16"
+            | "q5_matmul_tensor_w5a8_m64"
+            | "q5_matmul_tensor_w5a8_bf16_m64"
             | "q5_matmul_sg_tensor_sk4_r8"
             | "q5_matmul_sg_tensor_sk8_r8"
             | "q5_matmul_sg_tensor_sk4_m16"
@@ -259,6 +266,7 @@ impl KernelFamily {
             | "f32_to_i8_g64"
             | "bf16_to_i8_g64"
             | "f16_to_i8_g64"
+            | "q5_repack_planar_g64"
             | "q6_repack_planar_g64"
             | "q8_repack_planar_g64"
             | "q6_planar_matmul_tensor_bf16a_m128"
@@ -289,6 +297,10 @@ impl KernelFamily {
             | "q6_planar_matmul_tensor_w6a8_bf16"
             | "q6_planar_matmul_tensor_w6a8_m64"
             | "q6_planar_matmul_tensor_w6a8_bf16_m64"
+            | "q5_planar_matmul_tensor_w5a8"
+            | "q5_planar_matmul_tensor_w5a8_bf16"
+            | "q5_planar_matmul_tensor_w5a8_m64"
+            | "q5_planar_matmul_tensor_w5a8_bf16_m64"
             | "planar_sibling_matmul_tensor_bf16a_m128"
             | "planar_sibling_matmul_tensor_bf16a_bf16_m128"
             | "planar_sibling_matmul_tensor_bf16a_m64"
@@ -1008,7 +1020,9 @@ impl KernelFamily {
             | "qsa_compact_tree_kv"
             | "qsa_compact_tree_kv_batched10"
             | "attn_relpos_paged_tensor_gqa_hd128"
-            | "attn_relpos_paged_tensor_gqa_int8_hd128" => Self::Attention,
+            | "attn_relpos_paged_tensor_gqa_int8_hd128"
+            | "cross_attn_f32"
+            | "cross_attn_bf16" => Self::Attention,
             "gdn_step"
             | "gdn_step_deferred"
             | "gdn_step_tree_deferred"
@@ -2339,6 +2353,48 @@ mod tests {
                 KernelFamily::classify(kernel),
                 KernelFamily::Other,
                 "{kernel} must classify as KernelFamily::Other"
+            );
+        }
+    }
+
+    #[test]
+    fn cross_attn_kernels_classify_under_attention() {
+        for kernel in ["cross_attn_f32", "cross_attn_bf16"] {
+            let family = KernelFamily::classify(kernel);
+            assert_ne!(
+                family,
+                KernelFamily::Other,
+                "{kernel} must not fall through to KernelFamily::Other"
+            );
+            assert_eq!(
+                family,
+                KernelFamily::Attention,
+                "{kernel} must classify as KernelFamily::Attention"
+            );
+        }
+    }
+
+    #[test]
+    fn q5_w5a8_and_apple8_q8_half_wide_kernels_classify_under_matmul() {
+        for kernel in [
+            "q5_repack_planar_g64",
+            "q5_planar_matmul_tensor_w5a8",
+            "q5_planar_matmul_tensor_w5a8_bf16",
+            "q5_planar_matmul_tensor_w5a8_m64",
+            "q5_planar_matmul_tensor_w5a8_bf16_m64",
+            "q5_matmul_tensor_w5a8",
+            "q5_matmul_tensor_w5a8_bf16",
+            "q5_matmul_tensor_w5a8_m64",
+            "q5_matmul_tensor_w5a8_bf16_m64",
+            "q8_matmul_mma_half_wide",
+            "q8_matmul_mma_half_wide_bf16",
+            "q8_dequant_f16_tiled",
+        ] {
+            let family = KernelFamily::classify(kernel);
+            assert_eq!(
+                family,
+                KernelFamily::Matmul,
+                "{kernel} must classify as KernelFamily::Matmul"
             );
         }
     }

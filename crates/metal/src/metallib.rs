@@ -237,6 +237,10 @@ pub const TENSOR_KERNEL_FUNCTIONS: &[&str] = &[
     "attention_prefill_tensor_paged_bf16_d256_bq16",
     "q5_matmul_tensor",
     "q5_matmul_tensor_m64",
+    "q5_matmul_tensor_w5a8",
+    "q5_matmul_tensor_w5a8_bf16",
+    "q5_matmul_tensor_w5a8_m64",
+    "q5_matmul_tensor_w5a8_bf16_m64",
     "q5_matmul_sg_tensor_sk4_r8",
     "q5_matmul_sg_tensor_sk8_r8",
     "q5_matmul_sg_tensor_sk4_m16",
@@ -341,6 +345,7 @@ pub const TENSOR_KERNEL_FUNCTIONS: &[&str] = &[
     "f32_to_i8_g64",
     "bf16_to_i8_g64",
     "f16_to_i8_g64",
+    "q5_repack_planar_g64",
     "q6_repack_planar_g64",
     "q8_repack_planar_g64",
     "q6_planar_matmul_tensor_bf16a_m128",
@@ -371,6 +376,10 @@ pub const TENSOR_KERNEL_FUNCTIONS: &[&str] = &[
     "q6_planar_matmul_tensor_w6a8_bf16",
     "q6_planar_matmul_tensor_w6a8_m64",
     "q6_planar_matmul_tensor_w6a8_bf16_m64",
+    "q5_planar_matmul_tensor_w5a8",
+    "q5_planar_matmul_tensor_w5a8_bf16",
+    "q5_planar_matmul_tensor_w5a8_m64",
+    "q5_planar_matmul_tensor_w5a8_bf16_m64",
     "planar_sibling_matmul_tensor_bf16a_m128",
     "planar_sibling_matmul_tensor_bf16a_bf16_m128",
     "planar_sibling_matmul_tensor_bf16a_m64",
@@ -595,6 +604,9 @@ pub const HALF_MMA_KERNEL_FUNCTIONS: &[&str] = &[
     "q4_dequant_f16_tiled",
     "f16_matmul_mma_tiled",
     "f16_matmul_mma_tiled_bf16",
+    "q8_matmul_mma_half_wide",
+    "q8_matmul_mma_half_wide_bf16",
+    "q8_dequant_f16_tiled",
 ];
 
 /// The MSL functions committed unconditionally in `nn_bf16.metal`.
@@ -1098,6 +1110,13 @@ pub const RELPOS_ATTENTION_SPLIT_KERNEL_STEM: &str = "nn_relpos_attention_split"
 /// The GPU tree topology packing function committed in `nn_relpos_attention_split.metal`.
 pub const RELPOS_ATTENTION_SPLIT_TREE_PACK_FUNCTIONS: &[&str] = &["pack_relpos_gpu_tree_inputs"];
 
+/// The file stem whose sidecar declares the portable bidirectional multi-head
+/// cross-attention kernels (`nn_cross_attn.metal`).
+pub const CROSS_ATTN_KERNEL_STEM: &str = "nn_cross_attn";
+
+/// The MSL functions committed unconditionally in `nn_cross_attn.metal`.
+pub const CROSS_ATTN_KERNEL_FUNCTIONS: &[&str] = &["cross_attn_f32", "cross_attn_bf16"];
+
 /// The GPU families the selection table declares for one kernel.
 ///
 /// The families are the ones the kernel's own sidecar declares, so this is a
@@ -1393,6 +1412,7 @@ mod tests {
             super::IHC_ENGRAM_KERNEL_STEM,
             super::GATED_HC_KERNEL_STEM,
             super::DRAFT_SELECT_TREE_KERNEL_STEM,
+            super::CROSS_ATTN_KERNEL_STEM,
         ] {
             for family in ["apple7", "apple8", "apple9", "apple10", "apple11", "mac2"] {
                 assert!(
@@ -1598,6 +1618,10 @@ mod tests {
             (
                 "RELPOS_ATTENTION_SPLIT_TREE_PACK_FUNCTIONS",
                 super::RELPOS_ATTENTION_SPLIT_TREE_PACK_FUNCTIONS,
+            ),
+            (
+                "CROSS_ATTN_KERNEL_FUNCTIONS",
+                super::CROSS_ATTN_KERNEL_FUNCTIONS,
             ),
             ("GATED_HC_KERNELS", crate::nn::gated_hc::GATED_HC_KERNELS),
             (

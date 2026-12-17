@@ -697,6 +697,8 @@ def prepare_drafts(
     """Ensure DFlash2 / DFly2 drafters needed by selected engines and `speculative_mode` are cached."""
 
     active_model = model or config.model
+    if active_model.is_decision_model:
+        return {engine: None for engine in config.engines}
     resolved: dict[str, Path | None] = {}
     memo_by_fmt: dict[str, Path | None] = {}
 

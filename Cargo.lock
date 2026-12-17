@@ -675,6 +675,7 @@ dependencies = [
  "dflash2",
  "hy4_flash",
  "inkling2",
+ "joint_schema",
  "metal",
  "minicpm5",
  "qwen3_5",
@@ -886,6 +887,7 @@ dependencies = [
  "hf-hub",
  "hy4_flash",
  "inkling2",
+ "joint_schema",
  "metal",
  "minicpm5",
  "qwen3_5",
@@ -1464,6 +1466,16 @@ checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
 dependencies = [
  "getrandom 0.4.3",
  "libc",
+]
+
+[[package]]
+name = "joint_schema"
+version = "0.0.0"
+dependencies = [
+ "metal",
+ "qwen3_5",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

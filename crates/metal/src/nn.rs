@@ -27,6 +27,7 @@
 
 pub mod activation;
 pub mod cpu_coprefill;
+pub mod cross_attn;
 pub mod draft_select_tree;
 pub mod dsa;
 mod fused_mlp;
@@ -50,6 +51,10 @@ pub use activation::{
     encode_f32_to_bf16_into, encode_f32_to_f16_g64_into, encode_f32_to_f16_into,
     encode_f32_to_i8_g64_into, encode_skinny_f32_to_f16_rowsums_into, ensure_disjoint_buffers,
     F32Act, LinearInput, MxuF16G64Act, RawBf16Act, RawF16Act, SkinnyF16Act, W4A8Int8Act,
+};
+pub use cross_attn::{
+    encode_cross_attn_bf16, encode_cross_attn_f32, required_cross_attn_kernels, CrossAttnArgs,
+    CROSS_ATTN_BF16_KERNEL, CROSS_ATTN_F32_KERNEL, CROSS_ATTN_KERNELS, CROSS_ATTN_KERNEL_STEM,
 };
 pub use draft_select_tree::{
     encode_draft_select_tree, encode_draft_select_tree_pool_rows, encode_lane_descs,
@@ -280,6 +285,9 @@ pub use quant_tensor::{
     encode_q4_matmul_w4a16_mxu_gate_up_swiglu_f16, encode_q4_matmul_w4a16_mxu_m16_sk8_part,
     encode_q4_matmul_w4a8_mxu, encode_q4_repack_w4a8_mxu_g32, encode_q4_repack_w4a8_mxu_g64,
     encode_q4_repack_w4a8_mxu_zp_g32, encode_q4_repack_w4a8_mxu_zp_g64,
+    encode_q5_matmul_tensor_w5a8_typed, encode_q5_planar_matmul_tensor_w5a8_typed,
+    encode_q5_repack_planar_g64, encode_q6_planar_matmul_tensor_w6a8_typed,
+    encode_q8_matmul_tensor_w8a8_typed, encode_q8_planar_matmul_tensor_w8a8_typed,
     encode_qgate_split_qknorm_any_rows_f32, encode_qgate_split_qknorm_f32,
     encode_qgate_split_qknorm_rope_f32, encode_qkv_split_qgate_qknorm_bf16,
     encode_qkv_split_qgate_qknorm_rope_bf16, encode_rmsnorm_affine_to_i8_g32,
@@ -287,14 +295,27 @@ pub use quant_tensor::{
     encode_split3_bf16_to_f32, encode_split4_bf16_to_f32, encode_swiglu_bf16_to_f16_g64,
     encode_swiglu_concat_bf16_fwht32_in_to_i8_g32, encode_swiglu_concat_bf16_fwht32_in_to_i8_g64,
     encode_swiglu_concat_bf16_gated_to_f16_g64, encode_swiglu_concat_bf16_to_f16_g64,
-    encode_swiglu_concat_bf16_to_i8_g64, mxu_q4_bytes, repack_q4_slices_to_mxu,
-    repack_q4_zp_slices_to_mxu, supports_gdn_wy_tensor_prefill, w4a8_g32_scales_bytes, MxuEpilogue,
-    MxuGroupSize, MxuNormShortcut, MxuQ4Weight, MxuSchedule, CONV1D_SILU_BF16_STRIDED_KERNEL,
-    CONV1D_SILU_PREFILL_VEC4_KERNEL, GDN_BF16_DEFERRED_PREP_KERNEL,
-    GDN_NORM_GATE_FWHT32_IN_TO_I8_G64_VEC4_KERNEL, GDN_STEP_TREE_WY_DEFERRED_W16_KERNEL,
-    GDN_WY_PREP_TENSOR_C64_KERNEL, GDN_WY_SCAN_TENSOR_C64_KERNEL,
-    HC_UP_GATED_MIX_W4A16_MXU_M16_KERNEL, MUL_SIGMOID_FWHT32_IN_TO_I8_G64_VEC4_KERNEL,
-    MXU_OUT_BLOCK, NORMALIZE_QK_WARP_KERNEL, Q4_GROUP32, Q4_MATMUL_W4A16_MXU_M16_SK8_PART_KERNEL,
+    encode_swiglu_concat_bf16_to_i8_g64, mxu_q4_bytes, planar_q5_layout, repack_q4_slices_to_mxu,
+    repack_q4_zp_slices_to_mxu, repack_q5_to_planar, repack_q6_to_planar, repack_q8_to_planar,
+    supports_gdn_wy_tensor_prefill, w4a8_g32_scales_bytes, MxuEpilogue, MxuGroupSize,
+    MxuNormShortcut, MxuQ4Weight, MxuSchedule, PlanarQ5Layout, PlanarQ5Weight, PlanarQ6Weight,
+    PlanarQ8Weight, CONV1D_SILU_BF16_STRIDED_KERNEL, CONV1D_SILU_PREFILL_VEC4_KERNEL,
+    GDN_BF16_DEFERRED_PREP_KERNEL, GDN_NORM_GATE_FWHT32_IN_TO_I8_G64_VEC4_KERNEL,
+    GDN_STEP_TREE_WY_DEFERRED_W16_KERNEL, GDN_WY_PREP_TENSOR_C64_KERNEL,
+    GDN_WY_SCAN_TENSOR_C64_KERNEL, HC_UP_GATED_MIX_W4A16_MXU_M16_KERNEL,
+    MUL_SIGMOID_FWHT32_IN_TO_I8_G64_VEC4_KERNEL, MXU_OUT_BLOCK, NORMALIZE_QK_WARP_KERNEL,
+    Q4_GROUP32, Q4_MATMUL_W4A16_MXU_M16_SK8_PART_KERNEL, Q5_MATMUL_TENSOR_W5A8_BF16_KERNEL,
+    Q5_MATMUL_TENSOR_W5A8_BF16_M64_KERNEL, Q5_MATMUL_TENSOR_W5A8_KERNEL,
+    Q5_MATMUL_TENSOR_W5A8_M64_KERNEL, Q5_PLANAR_MATMUL_TENSOR_W5A8_BF16_KERNEL,
+    Q5_PLANAR_MATMUL_TENSOR_W5A8_BF16_M64_KERNEL, Q5_PLANAR_MATMUL_TENSOR_W5A8_KERNEL,
+    Q5_PLANAR_MATMUL_TENSOR_W5A8_M64_KERNEL, Q5_REPACK_PLANAR_G64_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_W6A8_BF16_KERNEL, Q6_PLANAR_MATMUL_TENSOR_W6A8_BF16_M64_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_W6A8_KERNEL, Q6_PLANAR_MATMUL_TENSOR_W6A8_M64_KERNEL,
+    Q6_REPACK_PLANAR_G64_KERNEL, Q8_MATMUL_TENSOR_W8A8_BF16_KERNEL,
+    Q8_MATMUL_TENSOR_W8A8_BF16_M64_KERNEL, Q8_MATMUL_TENSOR_W8A8_KERNEL,
+    Q8_MATMUL_TENSOR_W8A8_M64_KERNEL, Q8_PLANAR_MATMUL_TENSOR_W8A8_BF16_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_W8A8_BF16_M64_KERNEL, Q8_PLANAR_MATMUL_TENSOR_W8A8_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_W8A8_M64_KERNEL, Q8_REPACK_PLANAR_G64_KERNEL,
     QGATE_SPLIT_QKNORM_F32_KERNEL, QKV_SPLIT_QGATE_QKNORM_BF16_KERNEL, QUANT_TENSOR_KERNELS,
     QUANT_TENSOR_KERNEL_STEM, SPLIT3_BF16_TO_F32_KERNEL, SPLIT4_BF16_TO_F32_KERNEL,
     SPLIT_Z_GDN_GATES_BF16_KERNEL, SWIGLU_CONCAT_BF16_GATED_TO_F16_G64_KERNEL,
@@ -2257,6 +2278,69 @@ impl Device {
         })
     }
 
+    /// Whether this device supports Apple10+ planar `Q5G64` `W5A8` repacking and
+    /// coalesced `32x32x32` TensorOps matmuls (`q5_repack_planar_g64` +
+    /// `q5_planar_matmul_tensor_w5a8*`).
+    pub fn supports_planar_q5(&self) -> bool {
+        let repack_ok = self
+            .pipelines
+            .get(Q5_REPACK_PLANAR_G64_KERNEL)
+            .is_some_and(|pso| {
+                pso.thread_execution_width() == SIMDGROUP_WIDTH
+                    && pso.max_total_threads_per_threadgroup() >= 64
+            });
+        repack_ok
+            && [
+                Q5_PLANAR_MATMUL_TENSOR_W5A8_KERNEL,
+                Q5_PLANAR_MATMUL_TENSOR_W5A8_BF16_KERNEL,
+                Q5_PLANAR_MATMUL_TENSOR_W5A8_M64_KERNEL,
+                Q5_PLANAR_MATMUL_TENSOR_W5A8_BF16_M64_KERNEL,
+            ]
+            .into_iter()
+            .all(|name| {
+                self.pipelines.get(name).is_some_and(|pso| {
+                    pso.thread_execution_width() == SIMDGROUP_WIDTH
+                        && pso.max_total_threads_per_threadgroup() >= 128
+                })
+            })
+    }
+
+    /// Whether this device supports Apple8 wide-M (`M >= 64`) `Q8G64` half-MMA
+    /// GEMM (`mma_f32_to_f16` + `q8_matmul_mma_half_wide{,_bf16}`).
+    pub fn supports_q8_wide_gemm(&self) -> bool {
+        if !self.supports_wide_gemm() {
+            return false;
+        }
+        [Q8_HALF_MMA_WIDE_KERNEL, Q8_HALF_MMA_WIDE_BF16_KERNEL]
+            .into_iter()
+            .all(|name| {
+                self.pipelines.get(name).is_some_and(|pso| {
+                    pso.thread_execution_width() == SIMDGROUP_WIDTH
+                        && pso.max_total_threads_per_threadgroup() >= Q4_HALF_MMA_WIDE_LANES
+                })
+            })
+    }
+
+    /// Whether this device supports two-pass pre-tiled wide-M (`M >= 320`)
+    /// `Q8G64` prefill GEMM (`q8_dequant_f16_tiled` + `f16_matmul_mma_tiled{,_bf16}`).
+    pub fn supports_q8_tiled_wide_gemm(&self) -> bool {
+        if !self.supports_wide_gemm() {
+            return false;
+        }
+        [
+            Q8_DEQUANT_F16_TILED_KERNEL,
+            F16_MATMUL_MMA_TILED_KERNEL,
+            F16_MATMUL_MMA_TILED_BF16_KERNEL,
+        ]
+        .into_iter()
+        .all(|name| {
+            self.pipelines.get(name).is_some_and(|pso| {
+                pso.thread_execution_width() == SIMDGROUP_WIDTH
+                    && pso.max_total_threads_per_threadgroup() >= Q4_HALF_MMA_WIDE_LANES
+            })
+        })
+    }
+
     /// Whether this device compiled the portable single-threadgroup GPU draft
     /// tree selector (`draft_select_tree_gpu`).
     pub fn supports_draft_select_tree(&self) -> bool {
@@ -3466,6 +3550,21 @@ impl Encoder<'_> {
     /// Whether this device supports two-pass pre-tiled wide-M (`M >= 320`) Q4 prefill GEMM.
     pub fn supports_tiled_wide_gemm(&self) -> bool {
         self.device.supports_tiled_wide_gemm()
+    }
+
+    /// Whether this device supports Apple10+ planar `Q5G64` `W5A8` repacking and matmuls.
+    pub fn supports_planar_q5(&self) -> bool {
+        self.device.supports_planar_q5()
+    }
+
+    /// Whether this device supports Apple8 wide-M (`M >= 64`) Q8 prefill GEMM.
+    pub fn supports_q8_wide_gemm(&self) -> bool {
+        self.device.supports_q8_wide_gemm()
+    }
+
+    /// Whether this device supports two-pass pre-tiled wide-M (`M >= 320`) Q8 prefill GEMM.
+    pub fn supports_q8_tiled_wide_gemm(&self) -> bool {
+        self.device.supports_q8_tiled_wide_gemm()
     }
 
     /// Whether this encoder's device supports single-pass tiled MMA causal paged
@@ -11194,6 +11293,15 @@ pub const Q4_HALF_MMA_WIDE_BF16_KERNEL: &str = "q4_matmul_mma_half_wide_bf16";
 /// The kernel that dequantizes `Q4G64` weights into column-tiled `[out / 64, in, 64]` FP16.
 pub const Q4_DEQUANT_F16_TILED_KERNEL: &str = "q4_dequant_f16_tiled";
 
+/// The kernel that runs Apple8 wide-M FP16-activation `Q8G64` GEMM (`64x64x32`).
+pub const Q8_HALF_MMA_WIDE_KERNEL: &str = "q8_matmul_mma_half_wide";
+
+/// The kernel that runs Apple8 wide-M FP16-activation `Q8G64` GEMM writing BF16 outputs.
+pub const Q8_HALF_MMA_WIDE_BF16_KERNEL: &str = "q8_matmul_mma_half_wide_bf16";
+
+/// The kernel that dequantizes `Q8G64` weights into column-tiled `[out / 64, in, 64]` FP16.
+pub const Q8_DEQUANT_F16_TILED_KERNEL: &str = "q8_dequant_f16_tiled";
+
 /// The kernel that multiplies pre-converted FP16 activations by tiled FP16 weights (FP32 output).
 pub const F16_MATMUL_MMA_TILED_KERNEL: &str = "f16_matmul_mma_tiled";
 
@@ -11201,13 +11309,16 @@ pub const F16_MATMUL_MMA_TILED_KERNEL: &str = "f16_matmul_mma_tiled";
 pub const F16_MATMUL_MMA_TILED_BF16_KERNEL: &str = "f16_matmul_mma_tiled_bf16";
 
 /// Minimum row count where `wide_gemm` pre-converts activations to FP16 once
-/// before dispatching [`Q4_HALF_MMA_WIDE_KERNEL`].
+/// before dispatching [`Q4_HALF_MMA_WIDE_KERNEL`] / [`Q8_HALF_MMA_WIDE_KERNEL`].
 pub const Q4_WIDE_GEMM_MIN_ROWS: usize = 64;
 
 /// Minimum row count where two-pass pre-tiled weight dequantization
-/// (`q4_dequant_f16_tiled` + `f16_matmul_mma_tiled`) beats fused `wide_gemm`
-/// on Apple8 (`M2 Ultra` measured crossover between `M = 256` and `M = 512`).
+/// (`q{4,8}_dequant_f16_tiled` + `f16_matmul_mma_tiled`) beats fused `wide_gemm`
+/// on Apple8 (`M2 Ultra` physical Roofline crossover rounded to `BM = 64`).
 pub const Q4_TILED_WIDE_MIN_ROWS: usize = 320;
+
+/// Alias for the Apple8 two-pass tiled dequantization row crossover (`320`).
+pub const APPLE8_TILED_DEQUANT_MIN_ROWS: usize = Q4_TILED_WIDE_MIN_ROWS;
 
 /// Threadgroup width of [`MMA_F32_TO_F16_KERNEL`].
 const MMA_F32_TO_F16_LANES: usize = 256;
@@ -11574,11 +11685,16 @@ pub fn encode_q4_matmul_mma_half_wide_f16_bf16_out(
         .and_then(|elems| elems.checked_mul(size_of::<u16>()))
         .ok_or_else(|| GpuError::Encode("wide_gemm_bf16 output byte size overflow".into()))?;
     for (buf, align, needed, label) in [
-        (x_half, size_of::<u16>(), needed_half_bytes, "x_half"),
+        (x_half, size_of::<[u16; 8]>(), needed_half_bytes, "x_half"),
         (packed, size_of::<u32>(), req_packed, "packed"),
         (scales, size_of::<u16>(), req_scales, "scales"),
         (biases, size_of::<u16>(), req_biases, "biases"),
-        (out_bf16, size_of::<u16>(), needed_out_bytes, "out_bf16"),
+        (
+            out_bf16,
+            size_of::<[u16; 2]>(),
+            needed_out_bytes,
+            "out_bf16",
+        ),
     ] {
         if !buf.span.start.is_multiple_of(align) || buf.len() < needed {
             return Err(GpuError::Encode(format!(
@@ -11729,10 +11845,15 @@ fn encode_f16_matmul_mma_tiled_inner(
         .checked_mul(shape.out_features)
         .and_then(|elems| elems.checked_mul(out_elem_bytes))
         .ok_or_else(|| GpuError::Encode("f16_matmul_mma_tiled out size overflow".into()))?;
+    let out_align = if out_bf16 {
+        size_of::<[u16; 2]>()
+    } else {
+        size_of::<[f32; 2]>()
+    };
     for (buf, align, needed, label) in [
-        (x_half, size_of::<u16>(), req_half, "x_half"),
-        (w_tiled, 16, req_tiled, "w_tiled"),
-        (out, out_elem_bytes, req_out, "out"),
+        (x_half, size_of::<[u16; 8]>(), req_half, "x_half"),
+        (w_tiled, size_of::<[u16; 8]>(), req_tiled, "w_tiled"),
+        (out, out_align, req_out, "out"),
     ] {
         if !buf.span.start.is_multiple_of(align) || buf.len() < needed {
             return Err(GpuError::Encode(format!(
@@ -11799,6 +11920,244 @@ pub fn encode_q4_matmul_mma_half_wide_tiled_f16_bf16_out(
     out_bf16: &Buffer,
 ) -> Result<(), GpuError> {
     encode_q4_dequant_f16_tiled(
+        encoder,
+        shape.out_features,
+        shape.in_features,
+        packed,
+        scales,
+        biases,
+        w_tiled,
+    )?;
+    encode_f16_matmul_mma_tiled_inner(encoder, shape, x_half, w_tiled, out_bf16, true)
+}
+
+/// Dispatch [`Q8_HALF_MMA_WIDE_KERNEL`] directly on a pre-converted FP16
+/// activation buffer `x_half` (`[rows, in_features]`), writing FP32 outputs.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q8_matmul_mma_half_wide_f16(
+    encoder: &Encoder<'_>,
+    shape: HalfMmaMatmulShape,
+    x_half: &Buffer,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    let [_, req_packed, req_scales, req_biases, req_out] =
+        q8_required_bytes(shape.rows, shape.out_features, shape.in_features)?;
+    let needed_half_bytes = shape
+        .rows
+        .checked_mul(shape.in_features)
+        .and_then(|elems| elems.checked_mul(size_of::<u16>()))
+        .ok_or_else(|| {
+            GpuError::Encode("q8_matmul_mma_half_wide half activation byte size overflow".into())
+        })?;
+    for (buf, align, needed, label) in [
+        (x_half, size_of::<[u16; 8]>(), needed_half_bytes, "x_half"),
+        (packed, size_of::<u32>(), req_packed, "packed"),
+        (scales, size_of::<u16>(), req_scales, "scales"),
+        (biases, size_of::<u16>(), req_biases, "biases"),
+        (out, size_of::<[f32; 2]>(), req_out, "out"),
+    ] {
+        if !buf.span.start.is_multiple_of(align) || buf.len() < needed {
+            return Err(GpuError::Encode(format!(
+                "q8_matmul_mma_half_wide {label} buffer invalid (len={}, offset={}, needed={needed})",
+                buf.len(),
+                buf.span.start
+            )));
+        }
+    }
+    encoder.bind(0, x_half);
+    encoder.bind(1, packed);
+    encoder.bind(2, scales);
+    encoder.bind(3, biases);
+    encoder.bind(4, out);
+    encoder.set_u32x4(5, shape.config());
+    encoder.dispatch_threadgroups(
+        Q8_HALF_MMA_WIDE_KERNEL,
+        shape.out_features.div_ceil(Q4_HALF_MMA_WIDE_TILE),
+        shape.rows.div_ceil(Q4_HALF_MMA_WIDE_TILE),
+        Q4_HALF_MMA_WIDE_LANES,
+    )
+}
+
+/// Dispatch [`Q8_HALF_MMA_WIDE_BF16_KERNEL`] directly on a pre-converted FP16
+/// activation buffer `x_half`, writing BF16 (`u16`) outputs into `out_bf16`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q8_matmul_mma_half_wide_f16_bf16_out(
+    encoder: &Encoder<'_>,
+    shape: HalfMmaMatmulShape,
+    x_half: &Buffer,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    out_bf16: &Buffer,
+) -> Result<(), GpuError> {
+    let [_, req_packed, req_scales, req_biases, _] =
+        q8_required_bytes(shape.rows, shape.out_features, shape.in_features)?;
+    let needed_half_bytes = shape
+        .rows
+        .checked_mul(shape.in_features)
+        .and_then(|elems| elems.checked_mul(size_of::<u16>()))
+        .ok_or_else(|| {
+            GpuError::Encode(
+                "q8_matmul_mma_half_wide_bf16 half activation byte size overflow".into(),
+            )
+        })?;
+    let needed_out_bytes = shape
+        .rows
+        .checked_mul(shape.out_features)
+        .and_then(|elems| elems.checked_mul(size_of::<u16>()))
+        .ok_or_else(|| {
+            GpuError::Encode("q8_matmul_mma_half_wide_bf16 output byte size overflow".into())
+        })?;
+    for (buf, align, needed, label) in [
+        (x_half, size_of::<[u16; 8]>(), needed_half_bytes, "x_half"),
+        (packed, size_of::<u32>(), req_packed, "packed"),
+        (scales, size_of::<u16>(), req_scales, "scales"),
+        (biases, size_of::<u16>(), req_biases, "biases"),
+        (
+            out_bf16,
+            size_of::<[u16; 2]>(),
+            needed_out_bytes,
+            "out_bf16",
+        ),
+    ] {
+        if !buf.span.start.is_multiple_of(align) || buf.len() < needed {
+            return Err(GpuError::Encode(format!(
+                "q8_matmul_mma_half_wide_bf16 {label} buffer invalid (len={}, offset={}, needed={needed})",
+                buf.len(),
+                buf.span.start
+            )));
+        }
+    }
+    encoder.bind(0, x_half);
+    encoder.bind(1, packed);
+    encoder.bind(2, scales);
+    encoder.bind(3, biases);
+    encoder.bind(4, out_bf16);
+    encoder.set_u32x4(5, shape.config());
+    encoder.dispatch_threadgroups(
+        Q8_HALF_MMA_WIDE_BF16_KERNEL,
+        shape.out_features.div_ceil(Q4_HALF_MMA_WIDE_TILE),
+        shape.rows.div_ceil(Q4_HALF_MMA_WIDE_TILE),
+        Q4_HALF_MMA_WIDE_LANES,
+    )
+}
+
+/// Pre-convert `[rows, in_features]` FP32 activations into `x_half` and dispatch
+/// [`Q8_HALF_MMA_WIDE_KERNEL`].
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q8_matmul_mma_half_wide(
+    encoder: &Encoder<'_>,
+    shape: HalfMmaMatmulShape,
+    x: &Buffer,
+    x_half: &Buffer,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    encode_mma_f32_to_f16(encoder, shape.rows, shape.in_features, x, x_half)?;
+    encode_q8_matmul_mma_half_wide_f16(encoder, shape, x_half, packed, scales, biases, out)
+}
+
+/// Dequantize a whole-tile `Q8G64` weight `[out_features, in_features]` into
+/// column-tiled `[out_features / 64, in_features, 64]` FP16 inside `w_tiled`.
+///
+/// Uses exact FP32 `fma(float4(raw), float4(s), float4(b))` -> `half4` for
+/// `0.0`-ULP bitwise weight parity with `q8_matmul_mma`.
+pub fn encode_q8_dequant_f16_tiled(
+    encoder: &Encoder<'_>,
+    out_features: usize,
+    in_features: usize,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    w_tiled: &Buffer,
+) -> Result<(), GpuError> {
+    if out_features == 0
+        || in_features == 0
+        || !out_features.is_multiple_of(Q4_HALF_MMA_WIDE_TILE)
+        || !in_features.is_multiple_of(Q4_GROUP)
+    {
+        return Err(GpuError::Encode(format!(
+            "q8_dequant_f16_tiled requires 64-aligned non-zero (out, in), got ({out_features}, {in_features})"
+        )));
+    }
+    let [_, req_packed, req_scales, req_biases, _] =
+        q8_required_bytes(1, out_features, in_features)?;
+    let req_tiled = out_features
+        .checked_mul(in_features)
+        .and_then(|elems| elems.checked_mul(size_of::<u16>()))
+        .ok_or_else(|| GpuError::Encode("q8_dequant_f16_tiled byte size overflow".into()))?;
+    for (buf, align, needed, label) in [
+        (packed, size_of::<u32>(), req_packed, "packed"),
+        (scales, size_of::<u16>(), req_scales, "scales"),
+        (biases, size_of::<u16>(), req_biases, "biases"),
+        (w_tiled, 16, req_tiled, "w_tiled"),
+    ] {
+        if !buf.span.start.is_multiple_of(align) || buf.len() < needed {
+            return Err(GpuError::Encode(format!(
+                "q8_dequant_f16_tiled {label} buffer invalid (len={}, offset={}, needed={needed})",
+                buf.len(),
+                buf.span.start
+            )));
+        }
+    }
+    encoder.bind(0, packed);
+    encoder.bind(1, scales);
+    encoder.bind(2, biases);
+    encoder.bind(3, w_tiled);
+    encoder.set_u32x4(4, [out_features as u32, in_features as u32, 0, 0]);
+    encoder.dispatch_threadgroups(
+        Q8_DEQUANT_F16_TILED_KERNEL,
+        out_features / Q4_HALF_MMA_WIDE_TILE,
+        in_features / Q4_GROUP,
+        Q4_HALF_MMA_WIDE_LANES,
+    )
+}
+
+/// Two-pass pre-tiled `Q8G64` GEMM on pre-converted FP16 activations writing FP32 outputs.
+///
+/// Dequantizes the weight once via [`Q8_DEQUANT_F16_TILED_KERNEL`] into `w_tiled`
+/// and runs [`F16_MATMUL_MMA_TILED_KERNEL`].
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q8_matmul_mma_half_wide_tiled_f16(
+    encoder: &Encoder<'_>,
+    shape: HalfMmaMatmulShape,
+    x_half: &Buffer,
+    w_tiled: &Buffer,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    encode_q8_dequant_f16_tiled(
+        encoder,
+        shape.out_features,
+        shape.in_features,
+        packed,
+        scales,
+        biases,
+        w_tiled,
+    )?;
+    encode_f16_matmul_mma_tiled_inner(encoder, shape, x_half, w_tiled, out, false)
+}
+
+/// Two-pass pre-tiled `Q8G64` GEMM on pre-converted FP16 activations writing BF16 outputs.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q8_matmul_mma_half_wide_tiled_f16_bf16_out(
+    encoder: &Encoder<'_>,
+    shape: HalfMmaMatmulShape,
+    x_half: &Buffer,
+    w_tiled: &Buffer,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    out_bf16: &Buffer,
+) -> Result<(), GpuError> {
+    encode_q8_dequant_f16_tiled(
         encoder,
         shape.out_features,
         shape.in_features,
@@ -18526,11 +18885,34 @@ pub fn encode_vision_layer_norm_bf16(
     Ok(())
 }
 
+fn check_bf16_tensor_epilogue_buffer(
+    label: &'static str,
+    buf: &Buffer,
+    needed_bytes: usize,
+    align_bytes: usize,
+) -> Result<(), GpuError> {
+    if buf.len() < needed_bytes {
+        return Err(GpuError::RangeOutOfBounds {
+            offset: 0,
+            len: needed_bytes,
+            available: buf.len(),
+        });
+    }
+    if !buf.span.start().is_multiple_of(align_bytes) {
+        return Err(GpuError::Encode(format!(
+            "bf16_matmul_tensor_epilogue {label} buffer offset ({}) must be {align_bytes}-byte aligned",
+            buf.span.start()
+        )));
+    }
+    Ok(())
+}
+
 /// Fused Metal 4 `bf16_matmul_tensor` with bias and optional GELU / residual epilogue.
 ///
 /// `x_bf16` must be padded to `ceil(rows / 64) * 64` rows. For `_bf16` output kernels,
 /// `out` must hold `ceil(rows / 64) * 64 * out_features * 2` bytes (`BN = 128`);
 /// for `_f32` output kernels, `out` must hold `rows * out_features * 4` bytes (`BN = 64`).
+/// `bias_f32` must hold `out_features * 4` bytes (F32).
 #[allow(clippy::too_many_arguments)]
 pub fn encode_bf16_matmul_tensor_epilogue(
     encoder: &Encoder<'_>,
@@ -18543,12 +18925,64 @@ pub fn encode_bf16_matmul_tensor_epilogue(
     bias_f32: &Buffer,
     out: &Buffer,
 ) -> Result<(), GpuError> {
-    let bn = match kernel {
+    if rows == 0 || out_features == 0 || in_features == 0 {
+        return Err(GpuError::Encode(format!(
+            "bf16_matmul_tensor_epilogue requires non-zero dimensions, got rows={rows} out_features={out_features} in_features={in_features}"
+        )));
+    }
+    if u32::try_from(rows).is_err()
+        || u32::try_from(out_features).is_err()
+        || u32::try_from(in_features).is_err()
+    {
+        return Err(GpuError::Encode(format!(
+            "bf16_matmul_tensor_epilogue dimensions exceed u32::MAX (rows={rows}, out_features={out_features}, in_features={in_features})"
+        )));
+    }
+    let (bn, out_is_bf16) = match kernel {
         BF16_TENSOR_BIAS_BF16_KERNEL
         | BF16_TENSOR_BIAS_GELU_TANH_BF16_KERNEL
-        | BF16_TENSOR_BIAS_GELU_ERF_BF16_KERNEL => 128usize,
-        _ => 64usize,
+        | BF16_TENSOR_BIAS_GELU_ERF_BF16_KERNEL => (128usize, true),
+        BF16_TENSOR_BIAS_F32_KERNEL | BF16_TENSOR_BIAS_RESIDUAL_F32_KERNEL => (64usize, false),
+        _ => {
+            return Err(GpuError::Encode(format!(
+                "unsupported bf16_matmul_tensor_epilogue kernel '{kernel}'"
+            )));
+        }
     };
+    let padded_rows = rows.checked_next_multiple_of(64).ok_or_else(|| {
+        GpuError::Encode("bf16_matmul_tensor_epilogue padded_rows overflow".to_owned())
+    })?;
+    let x_needed = padded_rows
+        .checked_mul(in_features)
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| {
+            GpuError::Encode("bf16_matmul_tensor_epilogue x_bf16 byte overflow".to_owned())
+        })?;
+    let w_needed = out_features
+        .checked_mul(in_features)
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| {
+            GpuError::Encode("bf16_matmul_tensor_epilogue weight_bf16 byte overflow".to_owned())
+        })?;
+    let bias_needed = out_features.checked_mul(4).ok_or_else(|| {
+        GpuError::Encode("bf16_matmul_tensor_epilogue bias_f32 byte overflow".to_owned())
+    })?;
+    let out_needed = if out_is_bf16 {
+        padded_rows
+            .checked_mul(out_features)
+            .and_then(|v| v.checked_mul(2))
+    } else {
+        rows.checked_mul(out_features)
+            .and_then(|v| v.checked_mul(4))
+    }
+    .ok_or_else(|| GpuError::Encode("bf16_matmul_tensor_epilogue out byte overflow".to_owned()))?;
+
+    let out_align = if out_is_bf16 { 2 } else { 4 };
+    check_bf16_tensor_epilogue_buffer("x_bf16", x_bf16, x_needed, 16)?;
+    check_bf16_tensor_epilogue_buffer("weight_bf16", weight_bf16, w_needed, 16)?;
+    check_bf16_tensor_epilogue_buffer("bias_f32", bias_f32, bias_needed, 4)?;
+    check_bf16_tensor_epilogue_buffer("out", out, out_needed, out_align)?;
+
     encoder.bind(0, x_bf16);
     encoder.bind(1, weight_bf16);
     encoder.bind(2, bias_f32);
@@ -18580,6 +19014,60 @@ pub fn encode_bf16_matmul_tensor_bias_scaled_residual_f32(
     scale_f32: &Buffer,
     out_f32: &Buffer,
 ) -> Result<(), GpuError> {
+    if rows == 0 || out_features == 0 || in_features == 0 {
+        return Err(GpuError::Encode(format!(
+            "bf16_matmul_tensor_bias_scaled_residual_f32 requires non-zero dimensions, got rows={rows} out_features={out_features} in_features={in_features}"
+        )));
+    }
+    if u32::try_from(rows).is_err()
+        || u32::try_from(out_features).is_err()
+        || u32::try_from(in_features).is_err()
+    {
+        return Err(GpuError::Encode(format!(
+            "bf16_matmul_tensor_bias_scaled_residual_f32 dimensions exceed u32::MAX (rows={rows}, out_features={out_features}, in_features={in_features})"
+        )));
+    }
+    let padded_rows = rows.checked_next_multiple_of(64).ok_or_else(|| {
+        GpuError::Encode(
+            "bf16_matmul_tensor_bias_scaled_residual_f32 padded_rows overflow".to_owned(),
+        )
+    })?;
+    let x_needed = padded_rows
+        .checked_mul(in_features)
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| {
+            GpuError::Encode(
+                "bf16_matmul_tensor_bias_scaled_residual_f32 x_bf16 byte overflow".to_owned(),
+            )
+        })?;
+    let w_needed = out_features
+        .checked_mul(in_features)
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| {
+            GpuError::Encode(
+                "bf16_matmul_tensor_bias_scaled_residual_f32 weight_bf16 byte overflow".to_owned(),
+            )
+        })?;
+    let vec_needed = out_features.checked_mul(4).ok_or_else(|| {
+        GpuError::Encode(
+            "bf16_matmul_tensor_bias_scaled_residual_f32 vector byte overflow".to_owned(),
+        )
+    })?;
+    let out_needed = rows
+        .checked_mul(out_features)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| {
+            GpuError::Encode(
+                "bf16_matmul_tensor_bias_scaled_residual_f32 out_f32 byte overflow".to_owned(),
+            )
+        })?;
+
+    check_bf16_tensor_epilogue_buffer("x_bf16", x_bf16, x_needed, 16)?;
+    check_bf16_tensor_epilogue_buffer("weight_bf16", weight_bf16, w_needed, 16)?;
+    check_bf16_tensor_epilogue_buffer("bias_f32", bias_f32, vec_needed, 4)?;
+    check_bf16_tensor_epilogue_buffer("scale_f32", scale_f32, vec_needed, 4)?;
+    check_bf16_tensor_epilogue_buffer("out_f32", out_f32, out_needed, 4)?;
+
     encoder.bind(0, x_bf16);
     encoder.bind(1, weight_bf16);
     encoder.bind(2, bias_f32);
@@ -22374,5 +22862,361 @@ mod affine_q6_q8_binding_tests {
             b.command.commit();
             b.command.wait_until_completed();
         }
+    }
+
+    #[test]
+    fn bf16_matmul_tensor_epilogue_rejects_undersized_buffers_and_bf16_sized_bias() {
+        let Ok(device) = Device::open(&[]) else {
+            return;
+        };
+        let rows = 10usize;
+        let padded_rows = 64usize;
+        let out_features = 128usize;
+        let in_features = 64usize;
+
+        let x_ok = device.buffer(padded_rows * in_features * 2).unwrap();
+        let x_unpadded = device.buffer(rows * in_features * 2).unwrap();
+        let w_ok = device.buffer(out_features * in_features * 2).unwrap();
+        let w_small = device.buffer(out_features * in_features * 2 - 2).unwrap();
+        let bias_f32_ok = device.buffer(out_features * 4).unwrap();
+        let bias_bf16_too_small = device.buffer(out_features * 2).unwrap();
+        let out_bf16_ok = device.buffer(padded_rows * out_features * 2).unwrap();
+        let out_bf16_unpadded = device.buffer(rows * out_features * 2).unwrap();
+        let out_f32_ok = device.buffer(rows * out_features * 4).unwrap();
+        let out_f32_small = device.buffer(rows * out_features * 4 - 4).unwrap();
+
+        let enc = device.encode().unwrap();
+        // Zero dims & unknown kernel refused before binding.
+        assert!(matches!(
+            encode_bf16_matmul_tensor_epilogue(
+                &enc,
+                BF16_TENSOR_BIAS_F32_KERNEL,
+                0,
+                out_features,
+                in_features,
+                &x_ok,
+                &w_ok,
+                &bias_f32_ok,
+                &out_f32_ok,
+            ),
+            Err(GpuError::Encode(_))
+        ));
+        assert!(matches!(
+            encode_bf16_matmul_tensor_epilogue(
+                &enc,
+                "unknown_epilogue_kernel",
+                rows,
+                out_features,
+                in_features,
+                &x_ok,
+                &w_ok,
+                &bias_f32_ok,
+                &out_f32_ok,
+            ),
+            Err(GpuError::Encode(_))
+        ));
+        // Unpadded x_bf16 rejected.
+        assert!(matches!(
+            encode_bf16_matmul_tensor_epilogue(
+                &enc,
+                BF16_TENSOR_BIAS_F32_KERNEL,
+                rows,
+                out_features,
+                in_features,
+                &x_unpadded,
+                &w_ok,
+                &bias_f32_ok,
+                &out_f32_ok,
+            ),
+            Err(GpuError::RangeOutOfBounds { .. })
+        ));
+        // Undersized weight rejected.
+        assert!(matches!(
+            encode_bf16_matmul_tensor_epilogue(
+                &enc,
+                BF16_TENSOR_BIAS_F32_KERNEL,
+                rows,
+                out_features,
+                in_features,
+                &x_ok,
+                &w_small,
+                &bias_f32_ok,
+                &out_f32_ok,
+            ),
+            Err(GpuError::RangeOutOfBounds { .. })
+        ));
+        // BF16-sized bias (2 B/elem instead of F32 4 B/elem) rejected.
+        assert!(matches!(
+            encode_bf16_matmul_tensor_epilogue(
+                &enc,
+                BF16_TENSOR_BIAS_F32_KERNEL,
+                rows,
+                out_features,
+                in_features,
+                &x_ok,
+                &w_ok,
+                &bias_bf16_too_small,
+                &out_f32_ok,
+            ),
+            Err(GpuError::RangeOutOfBounds { .. })
+        ));
+        // Undersized F32 out rejected.
+        assert!(matches!(
+            encode_bf16_matmul_tensor_epilogue(
+                &enc,
+                BF16_TENSOR_BIAS_F32_KERNEL,
+                rows,
+                out_features,
+                in_features,
+                &x_ok,
+                &w_ok,
+                &bias_f32_ok,
+                &out_f32_small,
+            ),
+            Err(GpuError::RangeOutOfBounds { .. })
+        ));
+        // Unpadded BF16 out rejected.
+        assert!(matches!(
+            encode_bf16_matmul_tensor_epilogue(
+                &enc,
+                BF16_TENSOR_BIAS_BF16_KERNEL,
+                rows,
+                out_features,
+                in_features,
+                &x_ok,
+                &w_ok,
+                &bias_f32_ok,
+                &out_bf16_unpadded,
+            ),
+            Err(GpuError::RangeOutOfBounds { .. })
+        ));
+        // BF16-sized bias on BF16-out kernel also rejected.
+        assert!(matches!(
+            encode_bf16_matmul_tensor_epilogue(
+                &enc,
+                BF16_TENSOR_BIAS_GELU_ERF_BF16_KERNEL,
+                rows,
+                out_features,
+                in_features,
+                &x_ok,
+                &w_ok,
+                &bias_bf16_too_small,
+                &out_bf16_ok,
+            ),
+            Err(GpuError::RangeOutOfBounds { .. })
+        ));
+    }
+
+    #[test]
+    fn q8_and_q4_half_wide_f16_reject_misaligned_vector_views() {
+        let Ok(dev) = Device::open(&[
+            Q8_HALF_MMA_WIDE_KERNEL,
+            Q8_HALF_MMA_WIDE_BF16_KERNEL,
+            Q4_HALF_MMA_WIDE_BF16_KERNEL,
+            Q4_DEQUANT_F16_TILED_KERNEL,
+            Q8_DEQUANT_F16_TILED_KERNEL,
+            F16_MATMUL_MMA_TILED_KERNEL,
+            F16_MATMUL_MMA_TILED_BF16_KERNEL,
+        ]) else {
+            return;
+        };
+        let shape = HalfMmaMatmulShape::new(32, 64, 64).expect("valid shape");
+        let x_backing = dev
+            .buffer(shape.rows * shape.in_features * size_of::<u16>() + 32)
+            .unwrap();
+        let x_aligned = dev
+            .buffer_view(
+                &x_backing,
+                0,
+                shape.rows * shape.in_features * size_of::<u16>(),
+            )
+            .unwrap();
+        let x_misaligned = dev
+            .buffer_view(
+                &x_backing,
+                8,
+                shape.rows * shape.in_features * size_of::<u16>(),
+            )
+            .unwrap();
+
+        let [_, req_q8_packed, req_q8_scales, req_q8_biases, req_q8_out] =
+            q8_required_bytes(shape.rows, shape.out_features, shape.in_features).unwrap();
+        let q8_packed = dev.buffer(req_q8_packed).unwrap();
+        let q8_scales = dev.buffer(req_q8_scales).unwrap();
+        let q8_biases = dev.buffer(req_q8_biases).unwrap();
+
+        let out_f32_backing = dev.buffer(req_q8_out + 16).unwrap();
+        let out_f32_aligned = dev.buffer_view(&out_f32_backing, 0, req_q8_out).unwrap();
+        let out_f32_misaligned = dev.buffer_view(&out_f32_backing, 4, req_q8_out).unwrap();
+
+        let bf16_bytes = shape.rows * shape.out_features * size_of::<u16>();
+        let out_bf16_backing = dev.buffer(bf16_bytes + 16).unwrap();
+        let out_bf16_aligned = dev.buffer_view(&out_bf16_backing, 0, bf16_bytes).unwrap();
+        let out_bf16_misaligned = dev.buffer_view(&out_bf16_backing, 2, bf16_bytes).unwrap();
+
+        let enc = dev.encode().unwrap();
+        assert!(matches!(
+            encode_q8_matmul_mma_half_wide_f16(
+                &enc,
+                shape,
+                &x_misaligned,
+                &q8_packed,
+                &q8_scales,
+                &q8_biases,
+                &out_f32_aligned,
+            ),
+            Err(GpuError::Encode(_))
+        ));
+        assert!(matches!(
+            encode_q8_matmul_mma_half_wide_f16(
+                &enc,
+                shape,
+                &x_aligned,
+                &q8_packed,
+                &q8_scales,
+                &q8_biases,
+                &out_f32_misaligned,
+            ),
+            Err(GpuError::Encode(_))
+        ));
+        assert!(matches!(
+            encode_q8_matmul_mma_half_wide_f16_bf16_out(
+                &enc,
+                shape,
+                &x_misaligned,
+                &q8_packed,
+                &q8_scales,
+                &q8_biases,
+                &out_bf16_aligned,
+            ),
+            Err(GpuError::Encode(_))
+        ));
+        assert!(matches!(
+            encode_q8_matmul_mma_half_wide_f16_bf16_out(
+                &enc,
+                shape,
+                &x_aligned,
+                &q8_packed,
+                &q8_scales,
+                &q8_biases,
+                &out_bf16_misaligned,
+            ),
+            Err(GpuError::Encode(_))
+        ));
+
+        let [_, req_q4_packed, req_q4_scales, req_q4_biases, _] =
+            q4_required_bytes(shape.rows, shape.out_features, shape.in_features).unwrap();
+        let q4_packed = dev.buffer(req_q4_packed).unwrap();
+        let q4_scales = dev.buffer(req_q4_scales).unwrap();
+        let q4_biases = dev.buffer(req_q4_biases).unwrap();
+        assert!(matches!(
+            encode_q4_matmul_mma_half_wide_f16_bf16_out(
+                &enc,
+                shape,
+                &x_misaligned,
+                &q4_packed,
+                &q4_scales,
+                &q4_biases,
+                &out_bf16_aligned,
+            ),
+            Err(GpuError::Encode(_))
+        ));
+        assert!(matches!(
+            encode_q4_matmul_mma_half_wide_f16_bf16_out(
+                &enc,
+                shape,
+                &x_aligned,
+                &q4_packed,
+                &q4_scales,
+                &q4_biases,
+                &out_bf16_misaligned,
+            ),
+            Err(GpuError::Encode(_))
+        ));
+
+        // Pre-tiled Q4/Q8 siblings (`encode_f16_matmul_mma_tiled_inner`) must
+        // enforce the same 16B `x_half`, 8B FP32 `out`, and 4B BF16 `out` rules.
+        let w_tiled = dev
+            .buffer(shape.out_features * shape.in_features * size_of::<u16>())
+            .unwrap();
+        assert!(matches!(
+            encode_q4_matmul_mma_half_wide_tiled_f16(
+                &enc,
+                shape,
+                &x_misaligned,
+                &w_tiled,
+                &q4_packed,
+                &q4_scales,
+                &q4_biases,
+                &out_f32_aligned,
+            ),
+            Err(GpuError::Encode(_))
+        ));
+        assert!(matches!(
+            encode_q4_matmul_mma_half_wide_tiled_f16(
+                &enc,
+                shape,
+                &x_aligned,
+                &w_tiled,
+                &q4_packed,
+                &q4_scales,
+                &q4_biases,
+                &out_f32_misaligned,
+            ),
+            Err(GpuError::Encode(_))
+        ));
+        assert!(matches!(
+            encode_q4_matmul_mma_half_wide_tiled_f16_bf16_out(
+                &enc,
+                shape,
+                &x_misaligned,
+                &w_tiled,
+                &q4_packed,
+                &q4_scales,
+                &q4_biases,
+                &out_bf16_aligned,
+            ),
+            Err(GpuError::Encode(_))
+        ));
+        assert!(matches!(
+            encode_q4_matmul_mma_half_wide_tiled_f16_bf16_out(
+                &enc,
+                shape,
+                &x_aligned,
+                &w_tiled,
+                &q4_packed,
+                &q4_scales,
+                &q4_biases,
+                &out_bf16_misaligned,
+            ),
+            Err(GpuError::Encode(_))
+        ));
+        assert!(matches!(
+            encode_q8_matmul_mma_half_wide_tiled_f16(
+                &enc,
+                shape,
+                &x_misaligned,
+                &w_tiled,
+                &q8_packed,
+                &q8_scales,
+                &q8_biases,
+                &out_f32_aligned,
+            ),
+            Err(GpuError::Encode(_))
+        ));
+        assert!(matches!(
+            encode_q8_matmul_mma_half_wide_tiled_f16_bf16_out(
+                &enc,
+                shape,
+                &x_aligned,
+                &w_tiled,
+                &q8_packed,
+                &q8_scales,
+                &q8_biases,
+                &out_bf16_misaligned,
+            ),
+            Err(GpuError::Encode(_))
+        ));
+        drop(enc);
     }
 }

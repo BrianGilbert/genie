@@ -196,7 +196,10 @@ pub const KERNELS: &[&str] = &[
     "q4_matmul_tensor_w4a8_m32",
     "q4_matmul_tensor_w4a8_bf16_m32",
     "q5_matmul_row",
+    "q5_matmul_skinny",
     "q5_matmul_mma",
+    "q5_matmul_tensor",
+    "q5_matmul_tensor_m64",
     "q6_matmul",
     "q6_matmul_row",
     "q6_matmul_mma",
@@ -259,6 +262,141 @@ pub const KERNELS: &[&str] = &[
     "gdn_wy_scan_c64",
     "gdn_wy_scan_c64_generic",
 ];
+
+/// Return the deduplicated list of Metal kernels required by [`Model`] on
+/// `tier`, combining [`KERNELS`], paged KV/state-codec/FWHT/decode helpers, and
+/// the full `linear_dispatch` table for `Q4G64`, `Q5G64`, `Q6G64`, `Q8G64`, and
+/// `BF16` (including `Q5G64` Metal 4 TensorOps, split-K, and skinny kernels).
+pub fn required_qwen3_5_kernels(tier: nn::HardwareTier) -> Vec<&'static str> {
+    let mut kernels = Vec::with_capacity(KERNELS.len() + 96);
+    let mut push_unique = |name: &'static str| {
+        if !kernels.contains(&name) {
+            kernels.push(name);
+        }
+    };
+    for &name in KERNELS {
+        push_unique(name);
+    }
+    for &name in PAGED_KV_KERNELS {
+        push_unique(name);
+    }
+    for &name in metal::nn::FWHT32_KERNELS {
+        push_unique(name);
+    }
+    for &name in metal::nn::STATE_CODEC_KERNELS {
+        push_unique(name);
+    }
+    for name in metal::nn::row_fused_kernels() {
+        push_unique(name);
+    }
+    for name in metal::nn::row_splitk_kernels() {
+        push_unique(name);
+    }
+    for name in metal::nn::gemv_p1_kernels() {
+        push_unique(name);
+    }
+    for name in nn::required_linear_kernels(
+        &[
+            nn::WeightFormat::Q4G64,
+            nn::WeightFormat::Q5G64,
+            nn::WeightFormat::Q6G64,
+            nn::WeightFormat::Q8G64,
+            nn::WeightFormat::Bf16,
+        ],
+        tier,
+        true,
+    ) {
+        push_unique(name);
+    }
+    if tier == nn::HardwareTier::TensorOps {
+        for &name in &[
+            nn::Q5_MATMUL_TENSOR_W5A8_KERNEL,
+            nn::Q5_MATMUL_TENSOR_W5A8_BF16_KERNEL,
+            nn::Q5_MATMUL_TENSOR_W5A8_M64_KERNEL,
+            nn::Q5_MATMUL_TENSOR_W5A8_BF16_M64_KERNEL,
+            nn::Q5_REPACK_PLANAR_G64_KERNEL,
+            nn::Q5_PLANAR_MATMUL_TENSOR_W5A8_KERNEL,
+            nn::Q5_PLANAR_MATMUL_TENSOR_W5A8_BF16_KERNEL,
+            nn::Q5_PLANAR_MATMUL_TENSOR_W5A8_M64_KERNEL,
+            nn::Q5_PLANAR_MATMUL_TENSOR_W5A8_BF16_M64_KERNEL,
+        ] {
+            push_unique(name);
+        }
+    }
+    kernels
+}
+
+/// Configuration for [`Model::open_with_options`].
+#[derive(Debug, Clone)]
+pub struct OpenOptions<'a> {
+    /// Maximum context length in tokens.
+    pub context: usize,
+    /// Extra Metal kernel names compiled into the shared device.
+    pub extra_kernels: &'a [&'static str],
+    /// Compute and retain the checkpoint weight-identity digest during open.
+    pub identify: bool,
+    /// Paged KV cache storage precision.
+    pub kv_format: KvFormat,
+    /// Tokens per physical KV cache page.
+    pub page_size: usize,
+    /// Optional explicit physical KV page pool capacity.
+    pub pool_pages: Option<usize>,
+    /// Skip Apple10+ MXU repacking of `lm_head` while preserving its raw weight
+    /// buffers so `embed_gather_*` lexical prior lookup still works (saves
+    /// ~580 MiB UMA for decision models that never run full-vocab matmuls).
+    pub skip_lm_head_repack: bool,
+}
+
+impl<'a> OpenOptions<'a> {
+    /// Default options for opening a model with `context` tokens of KV capacity.
+    pub fn new(context: usize) -> Self {
+        Self {
+            context,
+            extra_kernels: &[],
+            identify: false,
+            kv_format: KvFormat::Fp32,
+            page_size: DEFAULT_KV_PAGE_SIZE,
+            pool_pages: None,
+            skip_lm_head_repack: false,
+        }
+    }
+
+    /// Compile `extra_kernels` into the model's Metal device.
+    pub fn with_extra_kernels(mut self, extra_kernels: &'a [&'static str]) -> Self {
+        self.extra_kernels = extra_kernels;
+        self
+    }
+
+    /// Enable or disable weight-identity digest computation at open.
+    pub fn with_identify(mut self, identify: bool) -> Self {
+        self.identify = identify;
+        self
+    }
+
+    /// Choose the paged KV cache precision format.
+    pub fn with_kv_format(mut self, kv_format: KvFormat) -> Self {
+        self.kv_format = kv_format;
+        self
+    }
+
+    /// Set the physical KV cache page size in tokens.
+    pub fn with_page_size(mut self, page_size: usize) -> Self {
+        self.page_size = page_size;
+        self
+    }
+
+    /// Override the physical KV page pool capacity in pages.
+    pub fn with_pool_pages(mut self, pool_pages: Option<usize>) -> Self {
+        self.pool_pages = pool_pages;
+        self
+    }
+
+    /// Skip `lm_head` MXU repacking (e.g. for decision models such as Clef).
+    pub fn with_skip_lm_head_repack(mut self, skip: bool) -> Self {
+        self.skip_lm_head_repack = skip;
+        self
+    }
+}
 
 /// The rows one block forward may carry.
 ///
@@ -790,6 +928,21 @@ impl IncoherenceSigns {
     }
 }
 
+/// Repacked Apple10+ TensorOps weight payload attached to a [`QuantizedBuffer`].
+enum RepackedWeight {
+    MxuQ4(metal::nn::MxuQ4Weight),
+    PlanarQ5(metal::nn::PlanarQ5Weight),
+}
+
+impl RepackedWeight {
+    fn resident_bytes(&self) -> u64 {
+        match self {
+            Self::MxuQ4(w) => w.resident_bytes(),
+            Self::PlanarQ5(w) => w.resident_bytes(),
+        }
+    }
+}
+
 /// One linear or embedding weight, resident on the device.
 #[derive(Clone)]
 struct QuantizedBuffer {
@@ -797,7 +950,7 @@ struct QuantizedBuffer {
     out: usize,
     input: usize,
     incoherence: Option<Box<IncoherenceSigns>>,
-    mxu: Option<Arc<metal::nn::MxuQ4Weight>>,
+    mxu: Option<Arc<RepackedWeight>>,
 }
 
 impl QuantizedBuffer {
@@ -1021,18 +1174,34 @@ impl QuantizedBuffer {
 
     /// Borrow MXU-repacked weight buffers when prepared on Apple10+.
     fn mxu(&self) -> Option<&metal::nn::MxuQ4Weight> {
-        self.mxu.as_deref()
+        match self.mxu.as_deref() {
+            Some(RepackedWeight::MxuQ4(w)) => Some(w),
+            _ => None,
+        }
     }
 
     /// Attach MXU-repacked weight buffers to this projection.
     fn set_mxu(&mut self, mxu: metal::nn::MxuQ4Weight) {
-        self.mxu = Some(Arc::new(mxu));
+        self.mxu = Some(Arc::new(RepackedWeight::MxuQ4(mxu)));
         self.clear_zero_points();
+    }
+
+    /// Borrow planar-repacked `Q5G64` weight buffers when prepared on Apple10+.
+    fn planar_q5(&self) -> Option<&metal::nn::PlanarQ5Weight> {
+        match self.mxu.as_deref() {
+            Some(RepackedWeight::PlanarQ5(w)) => Some(w),
+            _ => None,
+        }
+    }
+
+    /// Attach planar-repacked `Q5G64` weight buffers to this projection.
+    fn set_planar_q5(&mut self, planar: metal::nn::PlanarQ5Weight) {
+        self.mxu = Some(Arc::new(RepackedWeight::PlanarQ5(planar)));
     }
 
     /// Release redundant row-major `Affine` buffers once `self.mxu` is populated.
     fn drop_affine_for_mxu(&mut self) {
-        if self.mxu.is_some() && self.q4_parts().is_some() {
+        if self.mxu().is_some() && self.q4_parts().is_some() {
             self.storage = WeightStorage::MxuOnlyQ4;
             self.clear_zero_points();
         }
@@ -1053,11 +1222,11 @@ impl QuantizedBuffer {
             WeightStorage::MxuOnlyQ4 => 0,
             WeightStorage::Bf16 { weight } => weight.len() as u64,
         };
-        let mxu_bytes = self
+        let repacked_bytes = self
             .mxu
             .as_deref()
-            .map_or(0, metal::nn::MxuQ4Weight::resident_bytes);
-        base + mxu_bytes
+            .map_or(0, RepackedWeight::resident_bytes);
+        base + repacked_bytes
             + self
                 .incoherence
                 .as_deref()
@@ -1091,6 +1260,48 @@ impl QuantizedBuffer {
                 scales,
                 biases,
             } => Some((*packed_rank, packed, scales, biases)),
+            _ => None,
+        }
+    }
+
+    /// Return `(packed, scales, biases)` iff this weight is `Q5G64`.
+    fn q5_parts(&self) -> Option<(&Buffer, &Buffer, &Buffer)> {
+        match &self.storage {
+            WeightStorage::Affine {
+                bits: QuantBits::Q5,
+                packed,
+                scales,
+                biases,
+                ..
+            } => Some((packed, scales, biases)),
+            _ => None,
+        }
+    }
+
+    /// Return `(packed, scales, biases)` iff this weight is `Q6G64`.
+    fn q6_parts(&self) -> Option<(&Buffer, &Buffer, &Buffer)> {
+        match &self.storage {
+            WeightStorage::Affine {
+                bits: QuantBits::Q6,
+                packed,
+                scales,
+                biases,
+                ..
+            } => Some((packed, scales, biases)),
+            _ => None,
+        }
+    }
+
+    /// Return `(packed, scales, biases)` iff this weight is `Q8G64`.
+    fn q8_parts(&self) -> Option<(&Buffer, &Buffer, &Buffer)> {
+        match &self.storage {
+            WeightStorage::Affine {
+                bits: QuantBits::Q8,
+                packed,
+                scales,
+                biases,
+                ..
+            } => Some((packed, scales, biases)),
             _ => None,
         }
     }
@@ -1318,7 +1529,7 @@ impl<'a> QuantizedWeightRef<'a> {
         };
         let try_mxu_w4a8 = |encoder: &Encoder| -> Result<bool, GpuError> {
             if encoder.device().supports_w4a8_mxu() && in_features.is_multiple_of(nn::Q4_GROUP) {
-                if let Some(mxu_w) = self.inner.mxu.as_deref() {
+                if let Some(mxu_w) = self.inner.mxu() {
                     let codes_len = nn::w4a8_codes_bytes(rows, in_features).div_ceil(16) * 16;
                     let scales_len = nn::w4a8_scales_bytes(rows, in_features);
                     if partial.len() >= codes_len + scales_len {
@@ -1381,7 +1592,7 @@ impl<'a> QuantizedWeightRef<'a> {
                 if rows >= W4A8_UZU_MXU_MIN_ROWS && try_mxu_w4a8(encoder)? {
                     return Ok(());
                 }
-                let mxu_w = self.inner.mxu.as_deref().ok_or_else(|| {
+                let mxu_w = self.inner.mxu().ok_or_else(|| {
                     GpuError::Encode("MxuOnlyQ4 weight missing mxu payload".to_string())
                 })?;
                 let mat_in = if let Some(signs) = in_signs {
@@ -2848,7 +3059,9 @@ impl Scratch {
                 },
             )?,
             tiled_weight_f16: device.buffer(
-                if rows >= metal::nn::Q4_TILED_WIDE_MIN_ROWS && device.supports_tiled_wide_gemm() {
+                if rows >= metal::nn::APPLE8_TILED_DEQUANT_MIN_ROWS
+                    && (device.supports_tiled_wide_gemm() || device.supports_q8_tiled_wide_gemm())
+                {
                     apple8_prefill::tiled_weight_scratch_bytes(config)
                 } else {
                     0
@@ -3333,6 +3546,11 @@ pub struct Model {
     has_incoherence: bool,
     /// True once Apple10+ MXU-repacked `Q4G64` weights have been materialized.
     mxu_prepared: bool,
+    /// True once Apple10+ planar `Q6G64`/`Q8G64` weights have been materialized for W*A8 prefill.
+    planar_prepared: bool,
+    /// When `true`, `ensure_mxu_weights` skips repacking `lm_head` into MXU
+    /// tiles while keeping its raw weights intact for `embed_gather_*`.
+    skip_lm_head_repack: bool,
     state: Vec<LayerState>,
     /// Shared physical KV page pool across all requests served by this model.
     kv_pool: Arc<KvPagePool>,
@@ -3898,32 +4116,40 @@ impl Model {
         page_size: usize,
         pool_pages: Option<usize>,
     ) -> Result<Self, ModelError> {
+        Self::open_with_options(
+            directory,
+            OpenOptions::new(context)
+                .with_extra_kernels(extra)
+                .with_identify(identify)
+                .with_kv_format(kv_format)
+                .with_page_size(page_size)
+                .with_pool_pages(pool_pages),
+        )
+    }
+
+    /// Open the model with explicit [`OpenOptions`].
+    pub fn open_with_options(
+        directory: &std::path::Path,
+        options: OpenOptions<'_>,
+    ) -> Result<Self, ModelError> {
+        let OpenOptions {
+            context,
+            extra_kernels: extra,
+            identify,
+            kv_format,
+            page_size,
+            pool_pages,
+            skip_lm_head_repack,
+        } = options;
         let is_uzu = Weights::is_uzu_directory(directory);
         let config = read_config(directory)?;
-        let mut kernels: Vec<&'static str> = KERNELS.to_vec();
-        for name in PAGED_KV_KERNELS {
-            if !kernels.contains(name) {
-                kernels.push(name);
+        let mut kernels: Vec<&'static str> = Vec::with_capacity(KERNELS.len() + 128);
+        for tier in nn::HardwareTier::ALL {
+            for name in required_qwen3_5_kernels(tier) {
+                if !kernels.contains(&name) {
+                    kernels.push(name);
+                }
             }
-        }
-        for name in metal::nn::FWHT32_KERNELS {
-            if !kernels.contains(name) {
-                kernels.push(name);
-            }
-        }
-        for name in metal::nn::STATE_CODEC_KERNELS {
-            if !kernels.contains(name) {
-                kernels.push(name);
-            }
-        }
-        for name in metal::nn::row_fused_kernels() {
-            kernels.push(name);
-        }
-        for name in metal::nn::row_splitk_kernels() {
-            kernels.push(name);
-        }
-        for name in metal::nn::gemv_p1_kernels() {
-            kernels.push(name);
         }
         for name in extra {
             if !kernels.contains(name) {
@@ -4337,6 +4563,8 @@ impl Model {
             activation_format: metal::nn::ActivationFormat::default(),
             has_incoherence,
             mxu_prepared: false,
+            planar_prepared: false,
+            skip_lm_head_repack,
             embed,
             lm_head,
             final_norm,
@@ -4719,6 +4947,9 @@ impl Model {
         if format != metal::nn::ActivationFormat::Fp32 {
             let _ = self.ensure_mxu_weights();
         }
+        if format.uses_w4a8_prefill() {
+            let _ = self.ensure_planar_weights();
+        }
     }
 
     /// Materialize Apple10+ MXU-repacked `Q4G64` weights once on the GPU when
@@ -4737,10 +4968,15 @@ impl Model {
         let release_layer_affine = self.has_incoherence
             || current_own.saturating_add(layer_weight_bytes)
                 > self.device.recommended_max_working_set_bytes() / 2;
-        let extra_needed = if release_layer_affine {
-            1024 * 1024 * 1024 + self.lm_head.resident_bytes()
+        let lm_head_extra = if self.skip_lm_head_repack {
+            0
         } else {
-            self.lm_head.resident_bytes() + layer_weight_bytes
+            self.lm_head.resident_bytes()
+        };
+        let extra_needed = if release_layer_affine {
+            1024 * 1024 * 1024 + lm_head_extra
+        } else {
+            lm_head_extra + layer_weight_bytes
         };
         if !device_admits_mxu_repack(&self.device, current_own, extra_needed) {
             return Ok(());
@@ -5058,8 +5294,136 @@ impl Model {
                 }
             }
         }
-        repack_single(&mut self.lm_head)?;
+        if !self.skip_lm_head_repack {
+            repack_single(&mut self.lm_head)?;
+        }
         self.mxu_prepared = true;
+        if self.activation_format.uses_w4a8_prefill() {
+            self.ensure_planar_weights()?;
+        }
+        Ok(())
+    }
+
+    /// Lazily materialize Apple10+ `0.0%`-bloat `PlanarQ5Weight` (for `Q5G64`
+    /// with `out > 64`) when `activation_format.uses_w4a8_prefill()` is active.
+    ///
+    /// Layers deliberately promoted to `Q6G64` / `Q8G64` in mixed-precision
+    /// dynamic checkpoints (`self_attn.{q,k,v,o}`, GDN `out_proj`, boundary
+    /// `layers.{0,N-1}.mlp`, and narrow `in_proj_{a,b}`) remain on exact FP16
+    /// activations (`W6A16` / `W8A16` TensorOps) to avoid correlated INT8
+    /// activation drift on outlier-sensitive projections and eliminate unused
+    /// planar weight copies.
+    fn ensure_planar_weights(&mut self) -> Result<(), GpuError> {
+        if self.planar_prepared || !self.activation_format.uses_w4a8_prefill() {
+            return Ok(());
+        }
+        if !self.device.supports_planar_q5() {
+            return Ok(());
+        }
+
+        let mut extra_needed = 0u64;
+        let estimate_one = |w: &QuantizedBuffer| -> u64 {
+            if w.has_incoherence()
+                || !w.out.is_multiple_of(64)
+                || !w.input.is_multiple_of(nn::Q4_GROUP)
+            {
+                return 0;
+            }
+            if w.planar_q5().is_none()
+                && w.out > nn::W4A8_MAX_EXACT_OUT_FEATURES
+                && w.q5_parts().is_some()
+            {
+                return w.resident_bytes();
+            }
+            0
+        };
+        for layer in &self.layers {
+            match layer {
+                LayerWeights::Attention(attn) => {
+                    for w in [
+                        &attn.q,
+                        &attn.k,
+                        &attn.v,
+                        &attn.o,
+                        &attn.gate_proj,
+                        &attn.up_proj,
+                        &attn.down_proj,
+                    ] {
+                        extra_needed = extra_needed.saturating_add(estimate_one(w));
+                    }
+                }
+                LayerWeights::Delta(delta) => {
+                    for w in [
+                        &delta.in_proj_qkv,
+                        &delta.in_proj_z,
+                        &delta.out_proj,
+                        &delta.gate_proj,
+                        &delta.up_proj,
+                        &delta.down_proj,
+                    ] {
+                        extra_needed = extra_needed.saturating_add(estimate_one(w));
+                    }
+                }
+            }
+        }
+        if extra_needed == 0 {
+            self.planar_prepared = true;
+            return Ok(());
+        }
+        let current_own = self.resident_bytes().own;
+        if !device_admits_mxu_repack(&self.device, current_own, extra_needed) {
+            return Ok(());
+        }
+
+        let device = &self.device;
+        let repack_planar = |w: &mut QuantizedBuffer| -> Result<(), GpuError> {
+            if w.has_incoherence()
+                || !w.out.is_multiple_of(64)
+                || !w.input.is_multiple_of(nn::Q4_GROUP)
+            {
+                return Ok(());
+            }
+            if w.planar_q5().is_none() && w.out > nn::W4A8_MAX_EXACT_OUT_FEATURES {
+                if let Some((packed, scales, biases)) = w.q5_parts() {
+                    let planar = nn::repack_q5_to_planar(
+                        device,
+                        w.out,
+                        w.input,
+                        nn::Q4_GROUP,
+                        packed,
+                        scales,
+                        biases,
+                    )?;
+                    w.set_planar_q5(planar);
+                }
+            }
+            Ok(())
+        };
+
+        for layer in &mut self.layers {
+            match layer {
+                LayerWeights::Attention(attn) => {
+                    repack_planar(&mut attn.q)?;
+                    repack_planar(&mut attn.k)?;
+                    repack_planar(&mut attn.v)?;
+                    repack_planar(&mut attn.o)?;
+                    repack_planar(&mut attn.gate_proj)?;
+                    repack_planar(&mut attn.up_proj)?;
+                    repack_planar(&mut attn.down_proj)?;
+                }
+                LayerWeights::Delta(delta) => {
+                    repack_planar(&mut delta.in_proj_qkv)?;
+                    repack_planar(&mut delta.in_proj_z)?;
+                    // Explicitly skip `in_proj_a` / `in_proj_b` (`out <= 64`) to keep
+                    // narrow GDN recurrence gates on exact FP16 TensorOps.
+                    repack_planar(&mut delta.out_proj)?;
+                    repack_planar(&mut delta.gate_proj)?;
+                    repack_planar(&mut delta.up_proj)?;
+                    repack_planar(&mut delta.down_proj)?;
+                }
+            }
+        }
+        self.planar_prepared = true;
         Ok(())
     }
 
@@ -5223,8 +5587,10 @@ impl Model {
     /// active at `rows >= 2`, so `rows = 8..=16` share the same GEMM tile).
     pub fn uses_mxu_only_layers(&self) -> bool {
         self.layers.first().is_some_and(|layer| match layer {
-            LayerWeights::Attention(w) => !w.down_proj.has_affine_q4() && w.down_proj.mxu.is_some(),
-            LayerWeights::Delta(w) => !w.down_proj.has_affine_q4() && w.down_proj.mxu.is_some(),
+            LayerWeights::Attention(w) => {
+                !w.down_proj.has_affine_q4() && w.down_proj.mxu().is_some()
+            }
+            LayerWeights::Delta(w) => !w.down_proj.has_affine_q4() && w.down_proj.mxu().is_some(),
         })
     }
 
@@ -5277,8 +5643,8 @@ impl Model {
     /// the snapshot does not outlive the lane's life.
     fn snapshot_delta_state(&mut self) -> Result<(), ModelError> {
         self.flush_pending_gdn()?;
-        // Plan first, allocate second, copy third: one command carries the
-        // whole snapshot, and no borrow from the state list outlives it.
+        // Reuse existing snapshot buffers in-place when lengths/capacities match
+        // so ANE prefill does not allocate and page-zero 48 buffers per chunk.
         let sizes: Vec<(usize, usize)> = self
             .state
             .iter()
@@ -5289,13 +5655,27 @@ impl Model {
                 LayerState::Attention { .. } => None,
             })
             .collect();
-        let mut pairs: Vec<(Buffer, Buffer)> = Vec::with_capacity(sizes.len() * 2);
-        for (conv_bytes, recurrent_bytes) in &sizes {
-            let conv_backup = self.device.buffer(*conv_bytes)?;
-            let recurrent_backup = self.device.buffer(*recurrent_bytes)?;
-            pairs.push((conv_backup, recurrent_backup));
+        let reuse_existing = self.ane_delta_snapshot.as_ref().is_some_and(|existing| {
+            existing.len() == sizes.len()
+                && existing
+                    .iter()
+                    .zip(&sizes)
+                    .all(|((c, r), &(cb, rb))| c.len() >= cb && r.len() >= rb)
+        });
+        if !reuse_existing {
+            let mut pairs: Vec<(Buffer, Buffer)> = Vec::with_capacity(sizes.len());
+            for (conv_bytes, recurrent_bytes) in &sizes {
+                let conv_backup = self.device.buffer(*conv_bytes)?;
+                let recurrent_backup = self.device.buffer(*recurrent_bytes)?;
+                pairs.push((conv_backup, recurrent_backup));
+            }
+            self.ane_delta_snapshot = Some(pairs);
         }
-        let mut copies: Vec<(&Buffer, &Buffer, usize)> = Vec::with_capacity(pairs.len());
+        let pairs = self
+            .ane_delta_snapshot
+            .as_ref()
+            .expect("snapshot buffers just ensured");
+        let mut copies: Vec<(&Buffer, &Buffer, usize)> = Vec::with_capacity(pairs.len() * 2);
         let mut index = 0;
         for state in &self.state {
             if let LayerState::Delta {
@@ -5309,7 +5689,6 @@ impl Model {
             }
         }
         self.device.copy_many(&copies)?;
-        self.ane_delta_snapshot = Some(pairs);
         Ok(())
     }
 
@@ -5318,10 +5697,19 @@ impl Model {
         let Some(snapshot) = &self.ane_delta_snapshot else {
             return Ok(());
         };
-        let copies: Vec<(&Buffer, &Buffer, usize)> = snapshot
-            .iter()
-            .map(|(state, backup)| (backup, state, state.len()))
-            .collect();
+        let mut copies: Vec<(&Buffer, &Buffer, usize)> = Vec::with_capacity(snapshot.len() * 2);
+        let mut index = 0usize;
+        for state in &self.state {
+            if let LayerState::Delta {
+                conv, recurrent, ..
+            } = state
+            {
+                let (conv_backup, recurrent_backup) = &snapshot[index];
+                copies.push((conv_backup, conv, conv.len()));
+                copies.push((recurrent_backup, recurrent, recurrent.len()));
+                index += 1;
+            }
+        }
         self.device.copy_many(&copies)?;
         Ok(())
     }
@@ -5634,6 +6022,7 @@ impl Model {
             path,
             Some(tail),
             false,
+            None,
             None,
             true,
         );
@@ -5998,6 +6387,7 @@ impl Model {
             Some(tail),
             false,
             None,
+            None,
             defer_commit,
         );
         let mut chunks = flat.into_iter();
@@ -6142,7 +6532,170 @@ impl Model {
             None::<fn(&Encoder, &Buffer) -> Result<(), GpuError>>,
             false,
             None,
+            None,
         )
+    }
+
+    /// Advance a text block without computing or allocating `[rows, vocab]`
+    /// logits, run `final_norm` on every row, and write the resulting
+    /// `[tokens.len(), hidden_size]` FP32 post-`final_norm` hidden states into
+    /// `dst` starting at row `dst_row_offset` (byte offset
+    /// `dst_row_offset * hidden_size * size_of::<f32>()`).
+    ///
+    /// Automatically chunks inputs longer than [`BLOCK_ROWS_LIMIT`] (`1024`)
+    /// while keeping `alloc_full_logits = false` and never running an `lm_head`
+    /// matmul. Idempotent under ANE fallback/retry: a GPU re-run overwrites the
+    /// exact same row range cleanly.
+    pub fn forward_block_post_norm(
+        &mut self,
+        tokens: &[u32],
+        dst: &Buffer,
+        dst_row_offset: usize,
+    ) -> Result<(), ModelError> {
+        let total = tokens.len();
+        if total == 0 {
+            return Err(ModelError::Shape(
+                "a block must hold at least one token".to_string(),
+            ));
+        }
+        let _ = block_end(self.rotary_offset.counter(), total, self.context).ok_or_else(|| {
+            ModelError::Shape(format!(
+                "a block of {total} tokens at position {} would pass the context of {} tokens",
+                self.rotary_offset.counter(),
+                self.context
+            ))
+        })?;
+        self.rotary_offset.checked_scalar()?;
+        // Validate the entire destination range upfront before mutating state.
+        let _ = self.post_norm_dst_view(dst, dst_row_offset, total)?;
+
+        let mut row_cursor = 0usize;
+        for chunk in tokens.chunks(BLOCK_ROWS_LIMIT) {
+            let path = if self.rotary_offset.offset() == 0 && chunk.len() > 1 {
+                self.block_projection()
+            } else {
+                Projection::PerRow
+            };
+            let dst_view =
+                self.post_norm_dst_view(dst, dst_row_offset + row_cursor, chunk.len())?;
+            self.forward_text_block_inner(
+                chunk,
+                path,
+                None::<fn(&Encoder, &Buffer) -> Result<(), GpuError>>,
+                false,
+                None,
+                Some(&dst_view),
+            )?;
+            row_cursor += chunk.len();
+        }
+        Ok(())
+    }
+
+    /// Advance a single text chunk (`<= BLOCK_ROWS_LIMIT`), write
+    /// `[tokens.len(), hidden_size]` FP32 post-`final_norm` hidden states into
+    /// `(dst, dst_row_offset)`, and invoke `tail` inside the same Metal command
+    /// buffer immediately after `final_norm` (with `alloc_full_logits = false`,
+    /// zero `lm_head` matmul, and ANE-retry safety).
+    ///
+    /// The `&Buffer` passed to `tail` is the exact `[tokens.len(), hidden_size]`
+    /// FP32 slice view inside `dst` starting at `dst_row_offset`.
+    pub fn forward_block_post_norm_with_tail<F>(
+        &mut self,
+        tokens: &[u32],
+        dst: &Buffer,
+        dst_row_offset: usize,
+        tail: F,
+    ) -> Result<(), ModelError>
+    where
+        F: FnMut(&Encoder, &Buffer) -> Result<(), GpuError>,
+    {
+        if tokens.is_empty() {
+            return Err(ModelError::Shape(
+                "a block must hold at least one token".to_string(),
+            ));
+        }
+        if tokens.len() > BLOCK_ROWS_LIMIT {
+            return Err(ModelError::Shape(format!(
+                "forward_block_post_norm_with_tail accepts at most {BLOCK_ROWS_LIMIT} tokens per chunk, got {}",
+                tokens.len()
+            )));
+        }
+        self.rotary_offset.checked_scalar()?;
+        let dst_view = self.post_norm_dst_view(dst, dst_row_offset, tokens.len())?;
+        let path = if self.rotary_offset.offset() == 0 && tokens.len() > 1 {
+            self.block_projection()
+        } else {
+            Projection::PerRow
+        };
+        self.forward_text_block_inner(tokens, path, Some(tail), false, None, Some(&dst_view))
+    }
+
+    /// Advance a single text chunk (`<= BLOCK_ROWS_LIMIT`), capture one or more
+    /// GDN checkpoints inside the same GPU pass (`0 < row <= tokens.len()`,
+    /// strictly ascending), and write `[tokens.len(), hidden_size]` FP32
+    /// post-`final_norm` hidden states into `(dst, dst_row_offset)` with
+    /// `alloc_full_logits = false` and ANE-retry safety.
+    pub fn forward_block_post_norm_with_checkpoints(
+        &mut self,
+        tokens: &[u32],
+        dst: &Buffer,
+        dst_row_offset: usize,
+        format: crate::state_codec::CachedStateFormat,
+        checkpoint_rows: &[usize],
+    ) -> Result<(), ModelError> {
+        if checkpoint_rows.is_empty() {
+            return self.forward_block_post_norm(tokens, dst, dst_row_offset);
+        }
+        if tokens.is_empty() {
+            return Err(ModelError::Shape(
+                "a block must hold at least one token".to_string(),
+            ));
+        }
+        if tokens.len() > BLOCK_ROWS_LIMIT {
+            return Err(ModelError::Shape(format!(
+                "forward_block_post_norm_with_checkpoints accepts at most {BLOCK_ROWS_LIMIT} tokens per chunk, got {}",
+                tokens.len()
+            )));
+        }
+        self.rotary_offset.checked_scalar()?;
+        let dst_view = self.post_norm_dst_view(dst, dst_row_offset, tokens.len())?;
+        let path = if self.rotary_offset.offset() == 0 && tokens.len() > 1 {
+            self.block_projection()
+        } else {
+            Projection::PerRow
+        };
+        self.forward_text_block_inner(
+            tokens,
+            path,
+            None::<fn(&Encoder, &Buffer) -> Result<(), GpuError>>,
+            false,
+            Some((format, checkpoint_rows)),
+            Some(&dst_view),
+        )
+    }
+
+    fn post_norm_dst_view(
+        &self,
+        dst: &Buffer,
+        dst_row_offset: usize,
+        rows: usize,
+    ) -> Result<Buffer, ModelError> {
+        let row_bytes = self
+            .config
+            .hidden_size
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| {
+                ModelError::Shape("post-norm row byte width overflows usize".to_string())
+            })?;
+        let byte_offset = dst_row_offset.checked_mul(row_bytes).ok_or_else(|| {
+            ModelError::Shape("post-norm dst_row_offset overflows usize".to_string())
+        })?;
+        let write_bytes = rows.checked_mul(row_bytes).ok_or_else(|| {
+            ModelError::Shape("post-norm chunk byte length overflows usize".to_string())
+        })?;
+        self.device
+            .buffer_view(dst, byte_offset, write_bytes)
+            .map_err(ModelError::Gpu)
     }
 
     /// Advance a text block without computing logits while capturing one or more
@@ -6169,6 +6722,7 @@ impl Model {
             None::<fn(&Encoder, &Buffer) -> Result<(), GpuError>>,
             false,
             Some((format, checkpoint_rows)),
+            None,
         )
     }
 
@@ -6199,6 +6753,7 @@ impl Model {
             Some(tail),
             true,
             Some((format, checkpoint_rows)),
+            None,
         )
     }
 
@@ -6277,7 +6832,7 @@ impl Model {
     where
         F: FnMut(&Encoder, &Buffer) -> Result<(), GpuError>,
     {
-        self.forward_text_block_inner(tokens, path, tail, last_row_only, None)
+        self.forward_text_block_inner(tokens, path, tail, last_row_only, None, None)
     }
 
     fn forward_text_block_inner<F>(
@@ -6287,6 +6842,7 @@ impl Model {
         tail: Option<F>,
         last_row_only: bool,
         text_checkpoints: Option<(crate::state_codec::CachedStateFormat, &[usize])>,
+        post_norm_dst: Option<&Buffer>,
     ) -> Result<(), ModelError>
     where
         F: FnMut(&Encoder, &Buffer) -> Result<(), GpuError>,
@@ -6339,7 +6895,7 @@ impl Model {
             self.block = None;
             self.block_has_scores = false;
         }
-        let scored = tail.is_some();
+        let scored = tail.is_some() && post_norm_dst.is_none();
         let alloc_full_logits = scored && !last_row_only;
         if self.block.as_ref().is_none_or(|block| block.rows < rows) {
             let few_row = self.affine4 == Affine4::FewRow;
@@ -6373,6 +6929,17 @@ impl Model {
         // borrows the model.
         if let Some((format, ckpt_rows)) = text_checkpoints {
             self.ensure_text_gdn_checkpoint_pool(format, ckpt_rows.len())?;
+        }
+        // The lane's snapshot must happen BEFORE `take_request_state()` moves
+        // `self.state` out of `self`, otherwise `self.state` is empty and no
+        // gated-delta buffers are backed up for the GPU retry.
+        let lane_serves = self
+            .ane_ffn
+            .as_ref()
+            .is_some_and(|lane| !lane.retired() && lane.splits(rows));
+        let before = self.rotary_offset.counter();
+        if lane_serves {
+            self.snapshot_delta_state()?;
         }
         let mut state = self.take_request_state()?;
         // **T10 invariant.** A text-only block (including a text-only
@@ -6428,20 +6995,9 @@ impl Model {
                 taken,
                 last_row_only,
                 text_gdn_ckpts.as_ref(),
+                post_norm_dst,
             )
         };
-        // The lane's snapshot: a failed lane leaves the block's gated-delta
-        // writes half-done, and the re-run needs the state as it was. The
-        // key-value caches need no copy, because a re-run writes the same
-        // rows with the same values.
-        let lane_serves = self
-            .ane_ffn
-            .as_ref()
-            .is_some_and(|lane| !lane.retired() && lane.splits(rows));
-        let before = rotary.counter();
-        if lane_serves {
-            self.snapshot_delta_state()?;
-        }
         let result = run(self, &mut state);
         self.state = state;
         match result {
@@ -6526,6 +7082,7 @@ impl Model {
             Some(tail),
             false,
             None,
+            None,
         )
     }
 
@@ -6549,6 +7106,63 @@ impl Model {
             None::<fn(&Encoder, &Buffer) -> Result<(), GpuError>>,
             false,
             None,
+            None,
+        )
+    }
+
+    /// Feed a visual block without computing or allocating `[rows, vocab]`
+    /// logits, run `final_norm` on every row, and write the `[tokens.len(),
+    /// hidden_size]` FP32 post-`final_norm` hidden states into `(dst,
+    /// dst_row_offset)` (byte offset `dst_row_offset * hidden_size * 4`).
+    ///
+    /// Idempotent under ANE fallback/retry: if the ANE lane fails mid-block,
+    /// gated-delta state is restored and the GPU re-run overwrites the exact
+    /// same row slice in `dst`.
+    pub fn forward_visual_block_post_norm(
+        &mut self,
+        tokens: &[u32],
+        positions: &[[u32; 3]],
+        visual_features: &Buffer,
+        placeholder_row_offset: usize,
+        dst: &Buffer,
+        dst_row_offset: usize,
+    ) -> Result<(), ModelError> {
+        self.forward_visual_block_post_norm_with_checkpoint(
+            tokens,
+            positions,
+            visual_features,
+            placeholder_row_offset,
+            None,
+            dst,
+            dst_row_offset,
+        )
+    }
+
+    /// Feed a visual block, optionally capture a mid-block GDN checkpoint at
+    /// `checkpoint`, and write `[tokens.len(), hidden_size]` FP32
+    /// post-`final_norm` hidden states into `(dst, dst_row_offset)` with
+    /// `alloc_full_logits = false` and ANE-retry safety.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_visual_block_post_norm_with_checkpoint(
+        &mut self,
+        tokens: &[u32],
+        positions: &[[u32; 3]],
+        visual_features: &Buffer,
+        placeholder_row_offset: usize,
+        checkpoint: Option<(usize, crate::state_codec::CachedStateFormat)>,
+        dst: &Buffer,
+        dst_row_offset: usize,
+    ) -> Result<(), ModelError> {
+        let dst_view = self.post_norm_dst_view(dst, dst_row_offset, tokens.len())?;
+        self.forward_visual_block_inner(
+            tokens,
+            positions,
+            visual_features,
+            placeholder_row_offset,
+            None::<fn(&Encoder, &Buffer) -> Result<(), GpuError>>,
+            false,
+            checkpoint,
+            Some(&dst_view),
         )
     }
 
@@ -6577,6 +7191,7 @@ impl Model {
             Some(tail),
             true,
             checkpoint,
+            None,
         )
     }
 
@@ -6746,6 +7361,46 @@ impl Model {
         visual_features: &Buffer,
         feature_row_offset: usize,
     ) -> Result<(), ModelError> {
+        self.forward_visual_block_slice_inner(
+            tokens,
+            positions,
+            visual_features,
+            feature_row_offset,
+            None,
+        )
+    }
+
+    /// Feed a pure-visual subslice `visual_features[feature_row_offset .. feature_row_offset + tokens.len()]`
+    /// and write `[tokens.len(), hidden_size]` FP32 post-`final_norm` hidden
+    /// states into `(dst, dst_row_offset)` with `alloc_full_logits = false` and
+    /// ANE-retry safety.
+    pub fn forward_visual_block_post_norm_slice(
+        &mut self,
+        tokens: &[u32],
+        positions: &[[u32; 3]],
+        visual_features: &Buffer,
+        feature_row_offset: usize,
+        dst: &Buffer,
+        dst_row_offset: usize,
+    ) -> Result<(), ModelError> {
+        let dst_view = self.post_norm_dst_view(dst, dst_row_offset, tokens.len())?;
+        self.forward_visual_block_slice_inner(
+            tokens,
+            positions,
+            visual_features,
+            feature_row_offset,
+            Some(&dst_view),
+        )
+    }
+
+    fn forward_visual_block_slice_inner(
+        &mut self,
+        tokens: &[u32],
+        positions: &[[u32; 3]],
+        visual_features: &Buffer,
+        feature_row_offset: usize,
+        post_norm_dst: Option<&Buffer>,
+    ) -> Result<(), ModelError> {
         let rows = tokens.len();
         if rows == 0 {
             return Err(ModelError::Shape(
@@ -6773,9 +7428,24 @@ impl Model {
         if let Some(plan) = &self.capture {
             plan.fits(rows)?;
         }
+        let src_byte_offset = feature_row_offset
+            .checked_mul(self.config.hidden_size)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| {
+                ModelError::Shape(
+                    "visual feature_row_offset byte offset overflows usize".to_string(),
+                )
+            })?;
+        let selector = self.mrope_selector.clone().ok_or_else(|| {
+            ModelError::Shape(
+                "the model has no M-RoPE selector — was the visual config missing? \
+                     A visual block requires a selector built from mrope_section + \
+                     mrope_interleaved"
+                    .to_string(),
+            )
+        })?;
         self.flush_pending_gdn()?;
         let positions_buffer = self.visual_positions_for_block(positions)?;
-        let mut state = self.take_request_state()?;
 
         if self.affine4 == Affine4::FewRow
             && self
@@ -6805,65 +7475,90 @@ impl Model {
         self.kv
             .ensure_pages_for_write(self.rotary_offset.counter(), rows)?;
 
+        let rotary = self.rotary_offset;
+        let run_once = |model: &Self, state: &mut Vec<LayerState>| -> Result<(), ModelError> {
+            let lane_serves = model
+                .ane_ffn
+                .as_ref()
+                .is_some_and(|lane| !lane.retired() && lane.splits(rows));
+            let encoder = if lane_serves {
+                model.device.encode_plain()?
+            } else {
+                model.device.encode()?
+            };
+            if lane_serves {
+                model
+                    .ane_ffn
+                    .as_ref()
+                    .expect("lane_serves names an installed lane")
+                    .begin_block()
+                    .map_err(|failure| GpuError::Encode(failure.0))?;
+            }
+            let block = model
+                .block
+                .as_ref()
+                .expect("the block scratch was just ensured");
+            let scratch = &block.scratch;
+            metal::nn::encode_gdn_copy_f32_at(
+                &encoder,
+                visual_features,
+                src_byte_offset,
+                &scratch.x,
+                rows * model.config.hidden_size,
+            )?;
+            model.encode_visual_layers(
+                &encoder,
+                scratch,
+                state,
+                rows,
+                rotary,
+                positions.len(),
+                &positions_buffer,
+                &selector,
+                None,
+            )?;
+            if let Some(dst_view) = post_norm_dst {
+                model.norm(
+                    &encoder,
+                    &scratch.x,
+                    &model.final_norm,
+                    dst_view,
+                    model.config.hidden_size,
+                    rows,
+                )?;
+            }
+            model.finish_encode_with_lane_retryable(encoder, rows)
+        };
+
         let lane_serves = self
             .ane_ffn
             .as_ref()
             .is_some_and(|lane| !lane.retired() && lane.splits(rows));
-        let encoder = if lane_serves {
-            self.device.encode_plain()?
-        } else {
-            self.device.encode()?
-        };
+        let before = rotary.counter();
         if lane_serves {
-            self.ane_ffn
-                .as_ref()
-                .expect("lane_serves names an installed lane")
-                .begin_block()
-                .map_err(|failure| GpuError::Encode(failure.0))?;
+            self.snapshot_delta_state()?;
         }
-        let block = self
-            .block
-            .as_ref()
-            .expect("the block scratch was just ensured");
-        let scratch = &block.scratch;
-        let src_byte_offset = feature_row_offset
-            .checked_mul(self.config.hidden_size)
-            .and_then(|v| v.checked_mul(4))
-            .ok_or_else(|| {
-                ModelError::Shape(
-                    "visual feature_row_offset byte offset overflows usize".to_string(),
-                )
-            })?;
-        metal::nn::encode_gdn_copy_f32_at(
-            &encoder,
-            visual_features,
-            src_byte_offset,
-            &scratch.x,
-            rows * self.config.hidden_size,
-        )?;
-        let rotary = self.rotary_offset;
-        let selector = self.mrope_selector.clone().ok_or_else(|| {
-            ModelError::Shape(
-                "the model has no M-RoPE selector — was the visual config missing? \
-                     A visual block requires a selector built from mrope_section + \
-                     mrope_interleaved"
-                    .to_string(),
-            )
-        })?;
-        let encoded = self.encode_visual_layers(
-            &encoder,
-            scratch,
-            &mut state,
-            rows,
-            rotary,
-            positions.len(),
-            &positions_buffer,
-            &selector,
-            None,
-        );
+        let mut state = self.take_request_state()?;
+        let result = run_once(self, &mut state);
         self.state = state;
-        encoded?;
-        self.finish_encode_with_lane(encoder, rows)?;
+        match result {
+            Err(ModelError::AneUnusable(reason)) => {
+                metal::log_warn!(
+                    metal::log::LogDomain::Metal,
+                    model = "qwen3_5",
+                    "ANE prefill failed on a visual slice ({reason}); \
+                     re-running on GPU alone for this and subsequent blocks"
+                );
+                self.restore_delta_state()?;
+                self.rewind(before)
+                    .map_err(|error| ModelError::Shape(error.to_string()))?;
+                let mut state = self.take_request_state()?;
+                let retried = run_once(self, &mut state);
+                self.state = state;
+                retried?;
+            }
+            other => other?,
+        }
         self.block_has_scores = false;
         self.rotary_offset.seek(rotary.counter() + rows);
         Ok(())
@@ -6879,6 +7574,7 @@ impl Model {
         tail: Option<F>,
         last_row_only: bool,
         checkpoint: Option<(usize, crate::state_codec::CachedStateFormat)>,
+        post_norm_dst: Option<&Buffer>,
     ) -> Result<(), ModelError>
     where
         F: FnOnce(&Encoder, &Buffer) -> Result<(), GpuError>,
@@ -6904,17 +7600,19 @@ impl Model {
         if let Some(plan) = &self.capture {
             plan.fits(rows)?;
         }
+        let selector = self.mrope_selector.clone().ok_or_else(|| {
+            ModelError::Shape(
+                "the model has no M-RoPE selector — was the visual config missing? \
+                     A visual block requires a selector built from mrope_section + \
+                     mrope_interleaved"
+                    .to_string(),
+            )
+        })?;
         self.flush_pending_gdn()?;
         // Upload the per-row positions table before any encoder or
         // scratch borrow lands. The buffer is reused across calls
         // (R2-F3 invariant) — see `visual_positions_for_block`.
         let positions_buffer = self.visual_positions_for_block(positions)?;
-
-        // The state leaves the model for the length of the encode, because the
-        // layer functions take the states as an argument. It goes back on the
-        // error path too. The take comes before the scratch and the encoder
-        // below, because it needs the model mutably and they borrow it.
-        let mut state = self.take_request_state()?;
 
         // Ensure the block scratch is large enough; the encode path
         // below reuses the same scratch the text-only block path uses.
@@ -6927,7 +7625,7 @@ impl Model {
             self.block = None;
             self.block_has_scores = false;
         }
-        let scored = tail.is_some();
+        let scored = tail.is_some() && post_norm_dst.is_none();
         let alloc_full_logits = scored && !last_row_only;
         if self.block.as_ref().is_none_or(|block| block.rows < rows) {
             let few_row = self.affine4 == Affine4::FewRow;
@@ -6953,21 +7651,126 @@ impl Model {
             }
         }
         self.ensure_multirow_scratch(rows, self.rotary_offset.counter())?;
-        let block = self
-            .block
-            .as_ref()
-            .expect("the block scratch was just ensured");
-        let scratch = &block.scratch;
 
         let visual_rows = visual_embed_row_count(self.config.hidden_size, visual_features.len());
         let pure_visual = placeholder_row_offset == 0 && visual_rows == rows;
         if !pure_visual {
-            let mut tokens_buffer = scratch.token.clone();
+            let block = self
+                .block
+                .as_ref()
+                .expect("the block scratch was just ensured");
+            let mut tokens_buffer = block.scratch.token.clone();
             tokens_buffer.write_u32(tokens)?;
         }
         self.kv
             .ensure_pages_for_write(self.rotary_offset.counter(), rows)?;
 
+        let rotary = self.rotary_offset;
+        if tail.is_none() {
+            let run_unscored =
+                |model: &Self, state: &mut Vec<LayerState>| -> Result<(), ModelError> {
+                    let lane_serves = model
+                        .ane_ffn
+                        .as_ref()
+                        .is_some_and(|lane| !lane.retired() && lane.splits(rows));
+                    let encoder = if lane_serves {
+                        model.device.encode_plain()?
+                    } else {
+                        model.device.encode()?
+                    };
+                    if lane_serves {
+                        model
+                            .ane_ffn
+                            .as_ref()
+                            .expect("lane_serves names an installed lane")
+                            .begin_block()
+                            .map_err(|failure| GpuError::Encode(failure.0))?;
+                    }
+                    let block = model
+                        .block
+                        .as_ref()
+                        .expect("the block scratch was just ensured");
+                    let scratch = &block.scratch;
+                    if pure_visual {
+                        metal::nn::encode_gdn_copy_f32(
+                            &encoder,
+                            visual_features,
+                            &scratch.x,
+                            rows * model.config.hidden_size,
+                        )?;
+                    } else {
+                        model.embed_rows(&encoder, scratch, rows)?;
+                        overwrite_placeholder_rows(
+                            &encoder,
+                            &model.visual_zeros,
+                            visual_features,
+                            &scratch.x,
+                            model.config.hidden_size,
+                            visual_rows,
+                            placeholder_row_offset,
+                        )?;
+                    }
+                    model.encode_visual_layers(
+                        &encoder,
+                        scratch,
+                        state,
+                        rows,
+                        rotary,
+                        positions.len(),
+                        &positions_buffer,
+                        &selector,
+                        valid_ckpt,
+                    )?;
+                    if let Some(dst_view) = post_norm_dst {
+                        model.norm(
+                            &encoder,
+                            &scratch.x,
+                            &model.final_norm,
+                            dst_view,
+                            model.config.hidden_size,
+                            rows,
+                        )?;
+                    }
+                    model.finish_encode_with_lane_retryable(encoder, rows)
+                };
+            let lane_serves = self
+                .ane_ffn
+                .as_ref()
+                .is_some_and(|lane| !lane.retired() && lane.splits(rows));
+            let before = rotary.counter();
+            if lane_serves {
+                self.snapshot_delta_state()?;
+            }
+            let mut state = self.take_request_state()?;
+            let result = run_unscored(self, &mut state);
+            self.state = state;
+            match result {
+                Err(ModelError::AneUnusable(reason)) => {
+                    metal::log_warn!(
+                        metal::log::LogDomain::Metal,
+                        model = "qwen3_5",
+                        "ANE prefill failed on a visual block ({reason}); \
+                         re-running on GPU alone for this and subsequent blocks"
+                    );
+                    self.restore_delta_state()?;
+                    self.rewind(before)
+                        .map_err(|error| ModelError::Shape(error.to_string()))?;
+                    let mut state = self.take_request_state()?;
+                    let retried = run_unscored(self, &mut state);
+                    self.state = state;
+                    retried?;
+                }
+                other => other?,
+            }
+            self.block_has_scores = false;
+            self.rotary_offset.seek(rotary.counter() + rows);
+            return Ok(());
+        }
+
+        // The state leaves the model for the length of the encode, because the
+        // layer functions take the states as an argument. It goes back on the
+        // error path too.
+        let mut state = self.take_request_state()?;
         // A forward the lane serves encodes through the plain constructor,
         // for the same reason the text block does: its waits only pass once
         // the evaluations are enqueued after the commit.
@@ -6987,6 +7790,11 @@ impl Model {
                 .begin_block()
                 .map_err(|failure| GpuError::Encode(failure.0))?;
         }
+        let block = self
+            .block
+            .as_ref()
+            .expect("the block scratch was just ensured");
+        let scratch = &block.scratch;
         if pure_visual {
             // Every row of `scratch.x` is replaced by `visual_features`, so copy
             // `rows * hidden_size` floats in a single GPU dispatch instead of
@@ -7012,29 +7820,6 @@ impl Model {
                 placeholder_row_offset,
             )?;
         }
-        // F2: the attention layer dispatches M-RoPE in place of the
-        // scalar pair. The cache row base is the **token counter**,
-        // not the rotary coordinate (R1-F1 invariant). The rotary
-        // coordinate is checked once at the seam entry; the layers
-        // thread the same RotaryOffset through.
-        let rotary = self.rotary_offset;
-        let selector = self.mrope_selector.clone().ok_or_else(|| {
-            ModelError::Shape(
-                "the model has no M-RoPE selector — was the visual config missing? \
-                     A visual block requires a selector built from mrope_section + \
-                     mrope_interleaved"
-                    .to_string(),
-            )
-        })?;
-        // The positions buffer was uploaded at the seam entry (R2-F3
-        // invariant); see `visual_positions_for_block`. It is reused
-        // across calls.
-
-        let block = self
-            .block
-            .as_ref()
-            .expect("the block scratch was just ensured");
-        let scratch = &block.scratch;
         let encoded = self.encode_visual_layers(
             &encoder,
             scratch,
@@ -7049,6 +7834,16 @@ impl Model {
         self.state = state;
         encoded?;
 
+        if let Some(dst_view) = post_norm_dst {
+            self.norm(
+                &encoder,
+                &scratch.x,
+                &self.final_norm,
+                dst_view,
+                self.config.hidden_size,
+                rows,
+            )?;
+        }
         if let Some(tail) = tail {
             if last_row_only && rows > 1 {
                 let hidden = self.config.hidden_size;
@@ -7077,6 +7872,44 @@ impl Model {
         self.block_has_scores = scored;
         self.rotary_offset.seek(rotary.counter() + rows);
         Ok(())
+    }
+
+    /// End a whole-forward encode, returning `ModelError::AneUnusable` when
+    /// the ANE lane fails so retryable callers can restore state and re-run on
+    /// GPU alone.
+    fn finish_encode_with_lane_retryable(
+        &self,
+        encoder: Encoder<'_>,
+        rows: usize,
+    ) -> Result<(), ModelError> {
+        let lane = self
+            .ane_ffn
+            .as_ref()
+            .filter(|lane| !lane.retired() && lane.splits(rows));
+        if let Some(lane) = lane {
+            let commit = encoder.finish_deferred()?;
+            let enqueued = lane.enqueue();
+            let finished = commit.wait();
+            let judged = lane.finish();
+            match (enqueued, finished, judged) {
+                (Ok(()), Ok(()), Ok(())) => Ok(()),
+                (enqueued, finished, judged) => {
+                    let reason = match (enqueued, finished, judged) {
+                        (Err(failure), _, _) => failure.0,
+                        (_, _, Err(failure)) => failure.0,
+                        (_, Err(error), _) => error.to_string(),
+                        (Ok(()), Ok(()), Ok(())) => {
+                            unreachable!("the match arms above settled all three")
+                        }
+                    };
+                    lane.retire(&reason);
+                    Err(ModelError::AneUnusable(AneFfnError(reason)))
+                }
+            }
+        } else {
+            encoder.finish()?;
+            Ok(())
+        }
     }
 
     /// End a whole-forward encode, the lane-aware way.
@@ -7300,6 +8133,36 @@ impl Model {
         }
     }
 
+    /// Borrow the resident `lm_head` weight (`[vocab_size, hidden_size]`).
+    ///
+    /// Decision heads (such as `JointSchemaHead`) call
+    /// [`QuantizedWeightRef::encode_rows`] /
+    /// [`QuantizedWeightRef::encode_rows_device`] on this view to gather
+    /// lexical prior rows via `embed_gather_{q4,q5,q6,q8,bf16}` without running
+    /// a full-vocabulary `lm_head` matmul or requiring MXU repacking.
+    pub fn lm_head(&self) -> QuantizedWeightRef<'_> {
+        QuantizedWeightRef {
+            inner: &self.lm_head,
+        }
+    }
+
+    /// Gather `rows` token vectors from `lm_head` (`[rows, hidden_size]` FP32)
+    /// via the native `embed_gather_{q4,q5,q6,q8,bf16}` kernel.
+    pub fn encode_lm_head_gather(
+        &self,
+        encoder: &Encoder,
+        tokens: &Buffer,
+        out: &Buffer,
+        rows: usize,
+    ) -> Result<(), GpuError> {
+        self.lm_head().encode_rows(encoder, tokens, out, rows)
+    }
+
+    /// Borrow the resident `final_norm` weight (`[hidden_size]` FP32).
+    pub fn final_norm(&self) -> &Buffer {
+        &self.final_norm
+    }
+
     /// Which affine 4-bit path the block forward's projections take.
     pub fn affine4(&self) -> Affine4 {
         self.affine4
@@ -7388,6 +8251,7 @@ impl Model {
             tail,
             last_row_only,
             None,
+            None,
         )
     }
 
@@ -7405,6 +8269,7 @@ impl Model {
         tail: Option<F>,
         last_row_only: bool,
         text_gdn_ckpts: Option<&TextGdnCkptArg<'_>>,
+        post_norm_dst: Option<&Buffer>,
     ) -> Result<(), ModelError>
     where
         F: FnOnce(&Encoder, &Buffer) -> Result<(), GpuError>,
@@ -7421,6 +8286,7 @@ impl Model {
             tail,
             last_row_only,
             text_gdn_ckpts,
+            post_norm_dst,
             false,
         )?;
         Ok(())
@@ -7440,6 +8306,7 @@ impl Model {
         tail: Option<F>,
         last_row_only: bool,
         text_gdn_ckpts: Option<&TextGdnCkptArg<'_>>,
+        post_norm_dst: Option<&Buffer>,
         defer_commit: bool,
     ) -> Result<Option<DeferredCommit>, ModelError>
     where
@@ -7457,6 +8324,7 @@ impl Model {
             tail,
             last_row_only,
             text_gdn_ckpts,
+            post_norm_dst,
             defer_commit,
         )
     }
@@ -7475,6 +8343,7 @@ impl Model {
         tail: Option<F>,
         last_row_only: bool,
         text_gdn_ckpts: Option<&TextGdnCkptArg<'_>>,
+        post_norm_dst: Option<&Buffer>,
         defer_commit: bool,
     ) -> Result<Option<DeferredCommit>, ModelError>
     where
@@ -7670,7 +8539,19 @@ impl Model {
                     )?;
                 }
             }
-            if let Some(tail) = tail {
+            if let Some(dst_view) = post_norm_dst {
+                self.norm(
+                    &encoder,
+                    &scratch.x,
+                    &self.final_norm,
+                    dst_view,
+                    self.config.hidden_size,
+                    total,
+                )?;
+                if let Some(tail) = tail {
+                    tail(&encoder, dst_view)?;
+                }
+            } else if let Some(tail) = tail {
                 if last_row_only && total > 1 {
                     let hidden = self.config.hidden_size;
                     let src_offset = (total - 1) * hidden * 4;
@@ -7884,11 +8765,62 @@ impl Model {
         out: &Buffer,
         rows: usize,
     ) -> Result<(), GpuError> {
-        let linear_scratch = nn::LinearScratch::new().with_activation(
-            (weight.input <= scratch.half_activation_width).then_some(&scratch.half_activation),
-        );
-        let params = nn::LinearParams::f32_out(rows, weight.out, weight.input);
+        if !encoder.supports_tensor_matmul()
+            && encoder.supports_half_mma()
+            && rows >= metal::nn::Q4_WIDE_GEMM_MIN_ROWS
+            && weight.input <= scratch.half_activation_width
+            && weight.input.is_multiple_of(metal::nn::Q4_GROUP)
+            && weight
+                .out
+                .is_multiple_of(metal::nn::Q4_HALF_MMA_OUT_PER_GROUP)
+            && encoder.device().supports_q8_wide_gemm()
+        {
+            if let Some((packed, scales, biases)) = weight.q8_parts() {
+                let shape = metal::nn::HalfMmaMatmulShape::new(rows, weight.out, weight.input)
+                    .map_err(|error| GpuError::Encode(error.to_string()))?;
+                return apple8_prefill::encode_q8_wide(
+                    encoder,
+                    shape,
+                    input,
+                    &scratch.half_activation,
+                    &scratch.tiled_weight_f16,
+                    packed,
+                    scales,
+                    biases,
+                    out,
+                );
+            }
+        }
+        let prefer_w4a8 = self.activation_format.uses_w4a8_prefill()
+            && weight.out > metal::nn::W4A8_MAX_EXACT_OUT_FEATURES
+            && weight.q5_parts().is_some();
+        let w4a8_ok = prefer_w4a8
+            && rows > 32
+            && weight.input.is_multiple_of(metal::nn::Q4_GROUP)
+            && scratch.w4a8_codes.len() >= metal::nn::w4a8_codes_bytes(rows, weight.input)
+            && scratch.w4a8_scales.len() >= metal::nn::w4a8_scales_bytes(rows, weight.input);
+        let linear_scratch = nn::LinearScratch::new()
+            .with_activation(
+                (weight.input <= scratch.half_activation_width).then_some(&scratch.half_activation),
+            )
+            .with_w4a8_codes(w4a8_ok.then_some(&scratch.w4a8_codes))
+            .with_mxu_or_w4a8_scales(w4a8_ok.then_some(&scratch.w4a8_scales));
+        let params = nn::LinearParams::with_w4a8(rows, weight.out, weight.input, prefer_w4a8);
         let f32_input = nn::F32Act::new(input.clone(), rows, weight.input)?;
+        if w4a8_ok {
+            if let Some(planar_q5) = weight.planar_q5() {
+                let w4a8_act = nn::quant_tensor::encode_f32_to_i8_g64_typed(
+                    encoder,
+                    &f32_input,
+                    &scratch.w4a8_codes,
+                    &scratch.w4a8_scales,
+                )?;
+                nn::encode_q5_planar_matmul_tensor_w5a8_typed(
+                    encoder, &w4a8_act, planar_q5, out, 0, false,
+                )?;
+                return Ok(());
+            }
+        }
         match &weight.storage {
             WeightStorage::Affine {
                 bits: QuantBits::Q4,
@@ -7972,6 +8904,215 @@ impl Model {
                 Ok(())
             }
         }
+    }
+
+    /// Whether `weight` can execute an Apple10 W*A8 (`int8 x int8 -> int32`)
+    /// prefill matmul from pre-quantized `(w4a8_codes, w4a8_scales)` into F32
+    /// or BF16 output (`Q5G64` W5A8, `PlanarQ6Weight`, `PlanarQ8Weight` with
+    /// `out > 64`, row-major `Q8G64` W8A8 with `out > 64`, or `MxuQ4Weight`).
+    fn takes_w_a8_prefill(
+        &self,
+        encoder: &Encoder,
+        scratch: &Scratch,
+        path: Projection,
+        rows: usize,
+        weight: &QuantizedBuffer,
+    ) -> bool {
+        if path == Projection::Apple8ExactBlock
+            || !self.activation_format.uses_w4a8_prefill()
+            || !encoder.supports_tensor_matmul()
+            || rows <= 32
+            || weight.has_incoherence()
+            || weight.out <= metal::nn::W4A8_MAX_EXACT_OUT_FEATURES
+            || !weight.input.is_multiple_of(metal::nn::Q4_GROUP)
+            || scratch.w4a8_codes.len() < metal::nn::w4a8_codes_bytes(rows, weight.input)
+            || scratch.w4a8_scales.len() < metal::nn::w4a8_scales_bytes(rows, weight.input)
+        {
+            return false;
+        }
+        let dev = encoder.device();
+        if weight.mxu().is_some() {
+            return dev.supports_w4a8_mxu();
+        }
+        if weight.planar_q5().is_some() {
+            return dev.supports_planar_q5();
+        }
+        if weight.q5_parts().is_some() {
+            return dev
+                .max_threads_per_threadgroup(nn::Q5_MATMUL_TENSOR_W5A8_KERNEL)
+                .is_some()
+                && dev
+                    .max_threads_per_threadgroup(nn::Q5_MATMUL_TENSOR_W5A8_BF16_KERNEL)
+                    .is_some()
+                && dev
+                    .max_threads_per_threadgroup(nn::Q5_MATMUL_TENSOR_W5A8_M64_KERNEL)
+                    .is_some()
+                && dev
+                    .max_threads_per_threadgroup(nn::Q5_MATMUL_TENSOR_W5A8_BF16_M64_KERNEL)
+                    .is_some();
+        }
+        false
+    }
+
+    /// Encode one Apple10 W*A8 (`int8 x int8 -> int32`) prefill matmul from
+    /// pre-quantized `(codes, scales)` into F32 or BF16 output.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_w_a8_prefill_matmul(
+        &self,
+        encoder: &Encoder,
+        rows: usize,
+        weight: &QuantizedBuffer,
+        codes: &Buffer,
+        scales: &Buffer,
+        out: &Buffer,
+        bf16_out: bool,
+    ) -> Result<(), GpuError> {
+        if let Some(mxu) = weight.mxu() {
+            return self.encode_mxu_q4_matmul(
+                encoder,
+                false,
+                rows,
+                weight.input,
+                codes,
+                scales,
+                mxu,
+                out,
+                0,
+                None,
+                if bf16_out {
+                    metal::nn::MxuEpilogue::Bf16
+                } else {
+                    metal::nn::MxuEpilogue::F32
+                },
+            );
+        }
+        let codes_bytes = metal::nn::w4a8_codes_bytes(rows, weight.input);
+        let scales_bytes = metal::nn::w4a8_scales_bytes(rows, weight.input);
+        let codes_view = encoder.device().buffer_view(codes, 0, codes_bytes)?;
+        let scales_view = encoder.device().buffer_view(scales, 0, scales_bytes)?;
+        let w4a8_act = nn::W4A8Int8Act::new(codes_view, scales_view, rows, weight.input)?;
+        if let Some(planar_q5) = weight.planar_q5() {
+            nn::encode_q5_planar_matmul_tensor_w5a8_typed(
+                encoder, &w4a8_act, planar_q5, out, 0, bf16_out,
+            )?;
+            return Ok(());
+        }
+        if let Some((packed, w_scales, w_biases)) = weight.q5_parts() {
+            nn::encode_q5_matmul_tensor_w5a8_typed(
+                encoder,
+                &w4a8_act,
+                weight.out,
+                weight.input,
+                packed,
+                w_scales,
+                w_biases,
+                out,
+                bf16_out,
+            )?;
+            return Ok(());
+        }
+        Err(GpuError::Encode(
+            "encode_w_a8_prefill_matmul invoked on ineligible weight".into(),
+        ))
+    }
+
+    /// Encode narrow GDN gate pair (`in_proj_a`, `in_proj_b`, `out <= 64`)
+    /// sharing a single `f32_to_f16` activation conversion on Apple10 when both
+    /// are quantized non-Q4 projections.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_gdn_narrow_ab_shared_f16(
+        &self,
+        encoder: &Encoder,
+        scratch: &Scratch,
+        a_weight: &QuantizedBuffer,
+        b_weight: &QuantizedBuffer,
+        rows: usize,
+        path: Projection,
+    ) -> Result<(), GpuError> {
+        let can_share_f16 = encoder.supports_tensor_matmul()
+            && rows >= 2
+            && a_weight.input == b_weight.input
+            && a_weight.input <= scratch.half_activation_width
+            && a_weight.input.is_multiple_of(metal::nn::Q4_GROUP)
+            && encoder
+                .device()
+                .max_threads_per_threadgroup(nn::F32_TO_F16_KERNEL)
+                .is_some()
+            && (a_weight.q8_parts().is_some()
+                || a_weight.q6_parts().is_some()
+                || a_weight.q5_parts().is_some())
+            && (b_weight.q8_parts().is_some()
+                || b_weight.q6_parts().is_some()
+                || b_weight.q5_parts().is_some());
+        if can_share_f16 {
+            let padded_rows = metal::nn::q4_tensor_padded_rows(rows);
+            let half_bytes = padded_rows * a_weight.input * size_of::<u16>();
+            if scratch.half_activation.len() >= half_bytes {
+                let x_half =
+                    encoder
+                        .device()
+                        .buffer_view(&scratch.half_activation, 0, half_bytes)?;
+                let f16_act = nn::encode_f32_to_f16_into(
+                    encoder,
+                    &scratch.normed,
+                    &x_half,
+                    rows,
+                    a_weight.input,
+                )?;
+                let ls = nn::LinearScratch::new();
+                for (w, dst) in [(a_weight, &scratch.gate_a), (b_weight, &scratch.gate_b)] {
+                    let params = nn::LinearParams::f32_out(rows, w.out, w.input);
+                    let lw = if let Some((packed, scales, biases)) = w.q8_parts() {
+                        nn::LinearWeight::Q8G64 {
+                            packed,
+                            scales,
+                            biases,
+                        }
+                    } else if let Some((packed, scales, biases)) = w.q6_parts() {
+                        nn::LinearWeight::Q6G64 {
+                            packed,
+                            scales,
+                            biases,
+                        }
+                    } else if let Some((packed, scales, biases)) = w.q5_parts() {
+                        nn::LinearWeight::Q5G64 {
+                            packed,
+                            scales,
+                            biases,
+                        }
+                    } else {
+                        unreachable!("checked above")
+                    };
+                    nn::encode_linear_typed(
+                        encoder,
+                        params,
+                        nn::LinearInput::RawF16(f16_act.clone()),
+                        lw,
+                        dst,
+                        ls,
+                    )?;
+                }
+                return Ok(());
+            }
+        }
+        self.matmul(
+            encoder,
+            scratch,
+            &scratch.normed,
+            a_weight,
+            &scratch.gate_a,
+            rows,
+            path,
+        )?;
+        self.matmul(
+            encoder,
+            scratch,
+            &scratch.normed,
+            b_weight,
+            &scratch.gate_b,
+            rows,
+            path,
+        )
     }
 
     /// `out = input @ weight^T`, one row of `input` per token.
@@ -8805,7 +9946,7 @@ impl Model {
         } else {
             self.uses_w4a16_mxu(scratch, rows, weight)
         };
-        weight.mxu.is_some()
+        weight.mxu().is_some()
             && format_and_act_ok
             && path == Projection::PerRow
             && self.affine4_route(rows, weight.input) != metal::nn::Affine4Route::FewRow
@@ -8831,8 +9972,7 @@ impl Model {
             && !self.has_incoherence
             && (rows <= W4A16_MXU_MAX_ROWS || !weight.has_affine_q4())
             && weight
-                .mxu
-                .as_deref()
+                .mxu()
                 .is_some_and(|m| m.group_size == metal::nn::MxuGroupSize::G64 && !m.zero_point)
             && scratch.half_activation.len() >= rows * weight.input * 2
     }
@@ -8892,7 +10032,7 @@ impl Model {
         rows: usize,
         weight: &QuantizedBuffer,
     ) -> bool {
-        weight.mxu.is_some()
+        weight.mxu().is_some()
             && self.activation_format != metal::nn::ActivationFormat::Fp32
             && path == Projection::PerRow
             && self.affine4_route(rows, weight.input) != metal::nn::Affine4Route::FewRow
@@ -12790,6 +13930,121 @@ impl Model {
         Ok(true)
     }
 
+    /// Whether a non-Q4 MLP (`Q5G64` W5A8, `PlanarQ6Weight`, or `PlanarQ8Weight`)
+    /// can run the fused Apple10 INT8/BF16 bridge MLP (`[bf16_add_]rmsnorm_to_i8_g64`
+    /// -> `gate(bf16)` + `up(bf16)` -> `swiglu_bf16_to_i8_g64` -> `down(f32)` + `add`).
+    #[allow(clippy::too_many_arguments)]
+    fn can_encode_w_a8_mlp(
+        &self,
+        encoder: &Encoder,
+        scratch: &Scratch,
+        gate: &QuantizedBuffer,
+        up: &QuantizedBuffer,
+        down: &QuantizedBuffer,
+        rows: usize,
+        path: Projection,
+    ) -> bool {
+        let hidden = self.config.hidden_size;
+        let intermediate = self.config.intermediate_size;
+        hidden.is_multiple_of(metal::nn::Q4_GROUP)
+            && intermediate.is_multiple_of(metal::nn::Q4_GROUP)
+            && scratch.gate.len() >= rows * intermediate * 2
+            && scratch.up.len() >= rows * intermediate * 2
+            && self.takes_w_a8_prefill(encoder, scratch, path, rows, gate)
+            && self.takes_w_a8_prefill(encoder, scratch, path, rows, up)
+            && self.takes_w_a8_prefill(encoder, scratch, path, rows, down)
+    }
+
+    /// Fused Apple10 W*A8 MLP for `Q5G64` / `PlanarQ6` / `PlanarQ8` MLPs.
+    #[allow(clippy::too_many_arguments)]
+    fn try_encode_w_a8_mlp(
+        &self,
+        encoder: &Encoder,
+        scratch: &Scratch,
+        layer_norm: &Buffer,
+        proj_bf16_ready: bool,
+        gate: &QuantizedBuffer,
+        up: &QuantizedBuffer,
+        down: &QuantizedBuffer,
+        rows: usize,
+        path: Projection,
+    ) -> Result<bool, GpuError> {
+        let hidden = self.config.hidden_size;
+        let intermediate = self.config.intermediate_size;
+        if !self.can_encode_w_a8_mlp(encoder, scratch, gate, up, down, rows, path) {
+            return Ok(false);
+        }
+        if proj_bf16_ready {
+            metal::nn::encode_bf16_add_rmsnorm_to_i8_g64(
+                encoder,
+                rows,
+                hidden,
+                self.config.rms_norm_eps,
+                &scratch.x,
+                &scratch.projected,
+                layer_norm,
+                &scratch.w4a8_codes,
+                &scratch.w4a8_scales,
+            )?;
+        } else {
+            metal::nn::encode_rmsnorm_to_i8_g64(
+                encoder,
+                rows,
+                hidden,
+                self.config.rms_norm_eps,
+                &scratch.x,
+                layer_norm,
+                &scratch.w4a8_codes,
+                &scratch.w4a8_scales,
+                None,
+            )?;
+        }
+        self.encode_w_a8_prefill_matmul(
+            encoder,
+            rows,
+            gate,
+            &scratch.w4a8_codes,
+            &scratch.w4a8_scales,
+            &scratch.gate,
+            true,
+        )?;
+        self.encode_w_a8_prefill_matmul(
+            encoder,
+            rows,
+            up,
+            &scratch.w4a8_codes,
+            &scratch.w4a8_scales,
+            &scratch.up,
+            true,
+        )?;
+        metal::nn::encode_swiglu_bf16_to_i8_g64(
+            encoder,
+            rows,
+            intermediate,
+            &scratch.gate,
+            &scratch.up,
+            &scratch.w4a8_codes,
+            &scratch.w4a8_scales,
+        )?;
+        self.encode_w_a8_prefill_matmul(
+            encoder,
+            rows,
+            down,
+            &scratch.w4a8_codes,
+            &scratch.w4a8_scales,
+            &scratch.projected,
+            false,
+        )?;
+        metal::nn::encode_add(
+            encoder,
+            &scratch.x,
+            &scratch.projected,
+            &scratch.x,
+            rows * hidden,
+        )?;
+        Ok(true)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn mlp_with_cpu_split(
         &self,
@@ -12823,6 +14078,13 @@ impl Model {
                 down,
                 rows,
                 path,
+            )?
+        {
+            return Ok(());
+        }
+        if cpu_split.is_none()
+            && self.try_encode_w_a8_mlp(
+                encoder, scratch, layer_norm, false, gate, up, down, rows, path,
             )?
         {
             return Ok(());
@@ -13372,6 +14634,98 @@ impl Model {
                 return Ok(());
             }
         }
+        if let (
+            Some((gate_packed, gate_scales, gate_biases)),
+            Some((up_packed, up_scales, up_biases)),
+            Some((down_packed, down_scales, down_biases)),
+        ) = (gate.q8_parts(), up.q8_parts(), down.q8_parts())
+        {
+            if !encoder.supports_tensor_matmul()
+                && encoder.supports_half_mma()
+                && uses_wide_gemm_block(
+                    rows,
+                    gate.out,
+                    gate.input,
+                    scratch.half_activation_width,
+                    encoder.device().supports_q8_wide_gemm(),
+                )
+                && uses_wide_gemm_block(
+                    rows,
+                    up.out,
+                    up.input,
+                    scratch.half_activation_width,
+                    encoder.device().supports_q8_wide_gemm(),
+                )
+                && uses_wide_gemm_block(
+                    rows,
+                    down.out,
+                    down.input,
+                    scratch.half_activation_width,
+                    encoder.device().supports_q8_wide_gemm(),
+                )
+            {
+                let gate_shape = metal::nn::HalfMmaMatmulShape::new(rows, gate.out, gate.input)
+                    .map_err(|error| GpuError::Encode(error.to_string()))?;
+                let up_shape = metal::nn::HalfMmaMatmulShape::new(rows, up.out, up.input)
+                    .map_err(|error| GpuError::Encode(error.to_string()))?;
+                let down_shape = metal::nn::HalfMmaMatmulShape::new(rows, down.out, down.input)
+                    .map_err(|error| GpuError::Encode(error.to_string()))?;
+                metal::nn::encode_mma_f32_to_f16(
+                    encoder,
+                    rows,
+                    gate.input,
+                    &scratch.normed,
+                    &scratch.half_activation,
+                )?;
+                apple8_prefill::encode_q8_wide_f16_bf16_out(
+                    encoder,
+                    gate_shape,
+                    &scratch.half_activation,
+                    &scratch.tiled_weight_f16,
+                    gate_packed,
+                    gate_scales,
+                    gate_biases,
+                    &scratch.gate,
+                )?;
+                apple8_prefill::encode_q8_wide_f16_bf16_out(
+                    encoder,
+                    up_shape,
+                    &scratch.half_activation,
+                    &scratch.tiled_weight_f16,
+                    up_packed,
+                    up_scales,
+                    up_biases,
+                    &scratch.up,
+                )?;
+                metal::nn::encode_swiglu_bf16_to_f16(
+                    encoder,
+                    rows,
+                    intermediate,
+                    rows,
+                    &scratch.gate,
+                    &scratch.up,
+                    &scratch.half_activation,
+                )?;
+                apple8_prefill::encode_q8_wide_f16(
+                    encoder,
+                    down_shape,
+                    &scratch.half_activation,
+                    &scratch.tiled_weight_f16,
+                    down_packed,
+                    down_scales,
+                    down_biases,
+                    &scratch.projected,
+                )?;
+                metal::nn::encode_add(
+                    encoder,
+                    &scratch.x,
+                    &scratch.projected,
+                    &scratch.x,
+                    rows * hidden,
+                )?;
+                return Ok(());
+            }
+        }
         // Only fuse gate + up when both share Q4G64 precision; mixed precisions
         // execute unfused through `self.matmul`.
         if gate.has_affine_q4()
@@ -13790,6 +15144,37 @@ impl Model {
                     )?;
                 }
             }
+        } else if config.hidden_size.is_multiple_of(metal::nn::Q4_GROUP)
+            && self.takes_w_a8_prefill(encoder, scratch, path, total, &weights.q)
+            && self.takes_w_a8_prefill(encoder, scratch, path, total, &weights.k)
+            && self.takes_w_a8_prefill(encoder, scratch, path, total, &weights.v)
+        {
+            metal::nn::encode_rmsnorm_to_i8_g64(
+                encoder,
+                total,
+                config.hidden_size,
+                config.rms_norm_eps,
+                &scratch.x,
+                &weights.input_layernorm,
+                &scratch.w4a8_codes,
+                &scratch.w4a8_scales,
+                None,
+            )?;
+            for (weight, out) in [
+                (&weights.q, &scratch.qg),
+                (&weights.k, &scratch.k),
+                (&weights.v, &scratch.v),
+            ] {
+                self.encode_w_a8_prefill_matmul(
+                    encoder,
+                    total,
+                    weight,
+                    &scratch.w4a8_codes,
+                    &scratch.w4a8_scales,
+                    out,
+                    false,
+                )?;
+            }
         } else if qkv_all_affine_q4
             && !self.takes_w4a8_matrix(
                 encoder,
@@ -14027,6 +15412,60 @@ impl Model {
                     let shape = metal::nn::HalfMmaMatmulShape::new(total, weight.out, weight.input)
                         .map_err(|error| GpuError::Encode(error.to_string()))?;
                     apple8_prefill::encode_wide_f16(
+                        encoder,
+                        shape,
+                        &scratch.half_activation,
+                        &scratch.tiled_weight_f16,
+                        packed,
+                        scales,
+                        biases,
+                        out,
+                    )?;
+                }
+            } else if weights.q.q8_parts().is_some()
+                && weights.k.q8_parts().is_some()
+                && weights.v.q8_parts().is_some()
+                && self.takes_bf16_matrix(path, total, weights.q.input)
+                && !encoder.supports_tensor_matmul()
+                && encoder.supports_half_mma()
+                && uses_wide_gemm_block(
+                    total,
+                    weights.q.out,
+                    weights.q.input,
+                    scratch.half_activation_width,
+                    encoder.device().supports_q8_wide_gemm(),
+                )
+                && uses_wide_gemm_block(
+                    total,
+                    weights.k.out,
+                    weights.k.input,
+                    scratch.half_activation_width,
+                    encoder.device().supports_q8_wide_gemm(),
+                )
+                && uses_wide_gemm_block(
+                    total,
+                    weights.v.out,
+                    weights.v.input,
+                    scratch.half_activation_width,
+                    encoder.device().supports_q8_wide_gemm(),
+                )
+            {
+                metal::nn::encode_mma_f32_to_f16(
+                    encoder,
+                    total,
+                    weights.q.input,
+                    &scratch.normed,
+                    &scratch.half_activation,
+                )?;
+                for (weight, out) in [
+                    (&weights.q, &scratch.qg),
+                    (&weights.k, &scratch.k),
+                    (&weights.v, &scratch.v),
+                ] {
+                    let (packed, scales, biases) = weight.q8_parts().expect("checked q8");
+                    let shape = metal::nn::HalfMmaMatmulShape::new(total, weight.out, weight.input)
+                        .map_err(|error| GpuError::Encode(error.to_string()))?;
+                    apple8_prefill::encode_q8_wide_f16(
                         encoder,
                         shape,
                         &scratch.half_activation,
@@ -14467,6 +15906,105 @@ impl Model {
             );
         }
 
+        if self.takes_w_a8_prefill(encoder, scratch, path, total, &weights.o)
+            && (heads * head_dim).is_multiple_of(metal::nn::Q4_GROUP)
+        {
+            metal::nn::encode_mul_sigmoid_to_i8_g64(
+                encoder,
+                total,
+                heads * head_dim,
+                &scratch.attn_out,
+                &scratch.output_gate,
+                &scratch.w4a8_codes,
+                &scratch.w4a8_scales,
+            )?;
+            let can_mxu_mlp = cpu_split.is_none()
+                && self.can_encode_mxu_mlp(
+                    encoder,
+                    scratch,
+                    &weights.gate_proj,
+                    &weights.up_proj,
+                    &weights.down_proj,
+                    total,
+                    path,
+                );
+            let can_wa8_mlp = cpu_split.is_none()
+                && !can_mxu_mlp
+                && self.can_encode_w_a8_mlp(
+                    encoder,
+                    scratch,
+                    &weights.gate_proj,
+                    &weights.up_proj,
+                    &weights.down_proj,
+                    total,
+                    path,
+                );
+            let o_bf16_ready = total > 64
+                && scratch.projected.len() >= total * weights.o.out * 2
+                && (can_mxu_mlp || can_wa8_mlp);
+            self.encode_w_a8_prefill_matmul(
+                encoder,
+                total,
+                &weights.o,
+                &scratch.w4a8_codes,
+                &scratch.w4a8_scales,
+                &scratch.projected,
+                o_bf16_ready,
+            )?;
+            if o_bf16_ready {
+                if can_mxu_mlp
+                    && self.try_encode_mxu_mlp(
+                        encoder,
+                        scratch,
+                        &weights.post_attention_layernorm,
+                        true,
+                        weights.gate_up_mxu.as_ref(),
+                        &weights.gate_proj,
+                        &weights.up_proj,
+                        &weights.down_proj,
+                        total,
+                        path,
+                    )?
+                {
+                    return Ok(());
+                }
+                if can_wa8_mlp
+                    && self.try_encode_w_a8_mlp(
+                        encoder,
+                        scratch,
+                        &weights.post_attention_layernorm,
+                        true,
+                        &weights.gate_proj,
+                        &weights.up_proj,
+                        &weights.down_proj,
+                        total,
+                        path,
+                    )?
+                {
+                    return Ok(());
+                }
+            }
+            metal::nn::encode_add(
+                encoder,
+                &scratch.x,
+                &scratch.projected,
+                &scratch.x,
+                total * config.hidden_size,
+            )?;
+            return self.mlp_with_cpu_split(
+                encoder,
+                scratch,
+                layer,
+                &weights.post_attention_layernorm,
+                &weights.gate_proj,
+                &weights.up_proj,
+                &weights.down_proj,
+                total,
+                path,
+                cpu_split,
+            );
+        }
+
         if weights.o.has_affine_q4()
             && self.takes_w4a8_matrix(
                 encoder,
@@ -14756,6 +16294,37 @@ impl Model {
                     )?;
                 }
             }
+        } else if config.hidden_size.is_multiple_of(metal::nn::Q4_GROUP)
+            && self.takes_w_a8_prefill(encoder, scratch, Projection::PerRow, rows, &weights.q)
+            && self.takes_w_a8_prefill(encoder, scratch, Projection::PerRow, rows, &weights.k)
+            && self.takes_w_a8_prefill(encoder, scratch, Projection::PerRow, rows, &weights.v)
+        {
+            metal::nn::encode_rmsnorm_to_i8_g64(
+                encoder,
+                rows,
+                config.hidden_size,
+                config.rms_norm_eps,
+                &scratch.x,
+                &weights.input_layernorm,
+                &scratch.w4a8_codes,
+                &scratch.w4a8_scales,
+                None,
+            )?;
+            for (weight, out) in [
+                (&weights.q, &scratch.qg),
+                (&weights.k, &scratch.k),
+                (&weights.v, &scratch.v),
+            ] {
+                self.encode_w_a8_prefill_matmul(
+                    encoder,
+                    rows,
+                    weight,
+                    &scratch.w4a8_codes,
+                    &scratch.w4a8_scales,
+                    out,
+                    false,
+                )?;
+            }
         } else if qkv_all_affine_q4
             && !self.takes_w4a8_matrix(
                 encoder,
@@ -14963,6 +16532,60 @@ impl Model {
                     let shape = metal::nn::HalfMmaMatmulShape::new(rows, weight.out, weight.input)
                         .map_err(|error| GpuError::Encode(error.to_string()))?;
                     apple8_prefill::encode_wide_f16(
+                        encoder,
+                        shape,
+                        &scratch.half_activation,
+                        &scratch.tiled_weight_f16,
+                        packed,
+                        scales,
+                        biases,
+                        out,
+                    )?;
+                }
+            } else if weights.q.q8_parts().is_some()
+                && weights.k.q8_parts().is_some()
+                && weights.v.q8_parts().is_some()
+                && self.takes_bf16_matrix(Projection::PerRow, rows, weights.q.input)
+                && !encoder.supports_tensor_matmul()
+                && encoder.supports_half_mma()
+                && uses_wide_gemm_block(
+                    rows,
+                    weights.q.out,
+                    weights.q.input,
+                    scratch.half_activation_width,
+                    encoder.device().supports_q8_wide_gemm(),
+                )
+                && uses_wide_gemm_block(
+                    rows,
+                    weights.k.out,
+                    weights.k.input,
+                    scratch.half_activation_width,
+                    encoder.device().supports_q8_wide_gemm(),
+                )
+                && uses_wide_gemm_block(
+                    rows,
+                    weights.v.out,
+                    weights.v.input,
+                    scratch.half_activation_width,
+                    encoder.device().supports_q8_wide_gemm(),
+                )
+            {
+                metal::nn::encode_mma_f32_to_f16(
+                    encoder,
+                    rows,
+                    weights.q.input,
+                    &scratch.normed,
+                    &scratch.half_activation,
+                )?;
+                for (weight, out) in [
+                    (&weights.q, &scratch.qg),
+                    (&weights.k, &scratch.k),
+                    (&weights.v, &scratch.v),
+                ] {
+                    let (packed, scales, biases) = weight.q8_parts().expect("checked q8");
+                    let shape = metal::nn::HalfMmaMatmulShape::new(rows, weight.out, weight.input)
+                        .map_err(|error| GpuError::Encode(error.to_string()))?;
+                    apple8_prefill::encode_q8_wide_f16(
                         encoder,
                         shape,
                         &scratch.half_activation,
@@ -15395,6 +17018,102 @@ impl Model {
             )? {
                 return Ok(());
             }
+            return self.mlp(
+                encoder,
+                scratch,
+                layer_index,
+                &weights.post_attention_layernorm,
+                &weights.gate_proj,
+                &weights.up_proj,
+                &weights.down_proj,
+                rows,
+                Projection::PerRow,
+            );
+        }
+
+        if self.takes_w_a8_prefill(encoder, scratch, Projection::PerRow, rows, &weights.o)
+            && (heads * head_dim).is_multiple_of(metal::nn::Q4_GROUP)
+        {
+            metal::nn::encode_mul_sigmoid_to_i8_g64(
+                encoder,
+                rows,
+                heads * head_dim,
+                &scratch.attn_out,
+                &scratch.output_gate,
+                &scratch.w4a8_codes,
+                &scratch.w4a8_scales,
+            )?;
+            let can_mxu_mlp = self.can_encode_mxu_mlp(
+                encoder,
+                scratch,
+                &weights.gate_proj,
+                &weights.up_proj,
+                &weights.down_proj,
+                rows,
+                Projection::PerRow,
+            );
+            let can_wa8_mlp = !can_mxu_mlp
+                && self.can_encode_w_a8_mlp(
+                    encoder,
+                    scratch,
+                    &weights.gate_proj,
+                    &weights.up_proj,
+                    &weights.down_proj,
+                    rows,
+                    Projection::PerRow,
+                );
+            let o_bf16_ready = rows > 64
+                && scratch.projected.len() >= rows * weights.o.out * 2
+                && (can_mxu_mlp || can_wa8_mlp);
+            self.encode_w_a8_prefill_matmul(
+                encoder,
+                rows,
+                &weights.o,
+                &scratch.w4a8_codes,
+                &scratch.w4a8_scales,
+                &scratch.projected,
+                o_bf16_ready,
+            )?;
+            if o_bf16_ready {
+                if can_mxu_mlp
+                    && self.try_encode_mxu_mlp(
+                        encoder,
+                        scratch,
+                        &weights.post_attention_layernorm,
+                        true,
+                        weights.gate_up_mxu.as_ref(),
+                        &weights.gate_proj,
+                        &weights.up_proj,
+                        &weights.down_proj,
+                        rows,
+                        Projection::PerRow,
+                    )?
+                {
+                    return Ok(());
+                }
+                if can_wa8_mlp
+                    && self.try_encode_w_a8_mlp(
+                        encoder,
+                        scratch,
+                        &weights.post_attention_layernorm,
+                        true,
+                        &weights.gate_proj,
+                        &weights.up_proj,
+                        &weights.down_proj,
+                        rows,
+                        Projection::PerRow,
+                    )?
+                {
+                    return Ok(());
+                }
+            }
+            metal::nn::encode_add(
+                encoder,
+                &scratch.x,
+                &scratch.projected,
+                &scratch.x,
+                rows * config.hidden_size,
+            )?;
             return self.mlp(
                 encoder,
                 scratch,
@@ -15981,26 +17700,57 @@ impl Model {
                         )?;
                     }
                 } else {
-                    self.matmul(
+                    self.encode_gdn_narrow_ab_shared_f16(
                         encoder,
                         scratch,
-                        &scratch.normed,
                         &weights.in_proj_a,
-                        &scratch.gate_a,
-                        total,
-                        path,
-                    )?;
-                    self.matmul(
-                        encoder,
-                        scratch,
-                        &scratch.normed,
                         &weights.in_proj_b,
-                        &scratch.gate_b,
                         total,
                         path,
                     )?;
                 }
             }
+        } else if config.hidden_size.is_multiple_of(metal::nn::Q4_GROUP)
+            && self.takes_w_a8_prefill(encoder, scratch, path, total, &weights.in_proj_qkv)
+            && self.takes_w_a8_prefill(encoder, scratch, path, total, &weights.in_proj_z)
+        {
+            metal::nn::encode_rmsnorm_to_i8_g64(
+                encoder,
+                total,
+                config.hidden_size,
+                config.rms_norm_eps,
+                &scratch.x,
+                &weights.input_layernorm,
+                &scratch.w4a8_codes,
+                &scratch.w4a8_scales,
+                Some(&scratch.normed),
+            )?;
+            self.encode_w_a8_prefill_matmul(
+                encoder,
+                total,
+                &weights.in_proj_qkv,
+                &scratch.w4a8_codes,
+                &scratch.w4a8_scales,
+                &scratch.conv_in,
+                false,
+            )?;
+            self.encode_w_a8_prefill_matmul(
+                encoder,
+                total,
+                &weights.in_proj_z,
+                &scratch.w4a8_codes,
+                &scratch.w4a8_scales,
+                &scratch.z,
+                false,
+            )?;
+            self.encode_gdn_narrow_ab_shared_f16(
+                encoder,
+                scratch,
+                &weights.in_proj_a,
+                &weights.in_proj_b,
+                total,
+                path,
+            )?;
         } else if weights.in_proj_qkv.has_affine_q4()
             && weights.in_proj_z.has_affine_q4()
             && weights.in_proj_a.has_affine_q4()
@@ -16282,6 +18032,52 @@ impl Model {
                                 metal::nn::HalfMmaMatmulShape::new(total, weight.out, weight.input)
                                     .map_err(|error| GpuError::Encode(error.to_string()))?;
                             apple8_prefill::encode_wide_f16(
+                                encoder,
+                                shape,
+                                &scratch.half_activation,
+                                &scratch.tiled_weight_f16,
+                                packed,
+                                scales,
+                                biases,
+                                out,
+                            )?;
+                        }
+                    } else if weights.in_proj_qkv.q8_parts().is_some()
+                        && weights.in_proj_z.q8_parts().is_some()
+                        && self.takes_bf16_matrix(path, total, weights.in_proj_qkv.input)
+                        && !encoder.supports_tensor_matmul()
+                        && encoder.supports_half_mma()
+                        && uses_wide_gemm_block(
+                            total,
+                            weights.in_proj_qkv.out,
+                            weights.in_proj_qkv.input,
+                            scratch.half_activation_width,
+                            encoder.device().supports_q8_wide_gemm(),
+                        )
+                        && uses_wide_gemm_block(
+                            total,
+                            weights.in_proj_z.out,
+                            weights.in_proj_z.input,
+                            scratch.half_activation_width,
+                            encoder.device().supports_q8_wide_gemm(),
+                        )
+                    {
+                        metal::nn::encode_mma_f32_to_f16(
+                            encoder,
+                            total,
+                            weights.in_proj_qkv.input,
+                            &scratch.normed,
+                            &scratch.half_activation,
+                        )?;
+                        for (weight, out) in [
+                            (&weights.in_proj_qkv, &scratch.conv_in),
+                            (&weights.in_proj_z, &scratch.z),
+                        ] {
+                            let (packed, scales, biases) = weight.q8_parts().expect("checked q8");
+                            let shape =
+                                metal::nn::HalfMmaMatmulShape::new(total, weight.out, weight.input)
+                                    .map_err(|error| GpuError::Encode(error.to_string()))?;
+                            apple8_prefill::encode_q8_wide_f16(
                                 encoder,
                                 shape,
                                 &scratch.half_activation,
@@ -16710,6 +18506,109 @@ impl Model {
             {
                 return Ok(());
             }
+            return self.mlp_with_cpu_split(
+                encoder,
+                scratch,
+                layer,
+                &weights.post_attention_layernorm,
+                &weights.gate_proj,
+                &weights.up_proj,
+                &weights.down_proj,
+                total,
+                path,
+                cpu_split,
+            );
+        }
+
+        if v_head_dim == 128
+            && self.takes_w_a8_prefill(encoder, scratch, path, total, &weights.out_proj)
+        {
+            self.encode_mxu_gdn_norm_gate(
+                encoder,
+                scratch,
+                false,
+                total,
+                v_heads,
+                v_head_dim,
+                &scratch.delta,
+                use_wy_bf16,
+                if z_in_gate { &scratch.gate } else { &scratch.z },
+                z_in_gate.then_some((conv_dim, qzba_stride)),
+                &weights.norm,
+            )?;
+            let can_mxu_mlp = cpu_split.is_none()
+                && self.can_encode_mxu_mlp(
+                    encoder,
+                    scratch,
+                    &weights.gate_proj,
+                    &weights.up_proj,
+                    &weights.down_proj,
+                    total,
+                    path,
+                );
+            let can_wa8_mlp = cpu_split.is_none()
+                && !can_mxu_mlp
+                && self.can_encode_w_a8_mlp(
+                    encoder,
+                    scratch,
+                    &weights.gate_proj,
+                    &weights.up_proj,
+                    &weights.down_proj,
+                    total,
+                    path,
+                );
+            let out_bf16_ready = total > 64
+                && scratch.projected.len() >= total * weights.out_proj.out * 2
+                && (can_mxu_mlp || can_wa8_mlp);
+            self.encode_w_a8_prefill_matmul(
+                encoder,
+                total,
+                &weights.out_proj,
+                &scratch.w4a8_codes,
+                &scratch.w4a8_scales,
+                &scratch.projected,
+                out_bf16_ready,
+            )?;
+            if out_bf16_ready {
+                if can_mxu_mlp
+                    && self.try_encode_mxu_mlp(
+                        encoder,
+                        scratch,
+                        &weights.post_attention_layernorm,
+                        true,
+                        weights.gate_up_mxu.as_ref(),
+                        &weights.gate_proj,
+                        &weights.up_proj,
+                        &weights.down_proj,
+                        total,
+                        path,
+                    )?
+                {
+                    return Ok(());
+                }
+                if can_wa8_mlp
+                    && self.try_encode_w_a8_mlp(
+                        encoder,
+                        scratch,
+                        &weights.post_attention_layernorm,
+                        true,
+                        &weights.gate_proj,
+                        &weights.up_proj,
+                        &weights.down_proj,
+                        total,
+                        path,
+                    )?
+                {
+                    return Ok(());
+                }
+            }
+            metal::nn::encode_add(
+                encoder,
+                &scratch.x,
+                &scratch.projected,
+                &scratch.x,
+                total * config.hidden_size,
+            )?;
             return self.mlp_with_cpu_split(
                 encoder,
                 scratch,
@@ -19176,6 +21075,37 @@ impl Model {
                     )?;
                 }
             }
+        } else if config.hidden_size.is_multiple_of(metal::nn::Q4_GROUP)
+            && self.takes_w_a8_prefill(encoder, scratch, path, total, &weights.q)
+            && self.takes_w_a8_prefill(encoder, scratch, path, total, &weights.k)
+            && self.takes_w_a8_prefill(encoder, scratch, path, total, &weights.v)
+        {
+            metal::nn::encode_rmsnorm_to_i8_g64(
+                encoder,
+                total,
+                config.hidden_size,
+                config.rms_norm_eps,
+                &scratch.x,
+                &weights.input_layernorm,
+                &scratch.w4a8_codes,
+                &scratch.w4a8_scales,
+                None,
+            )?;
+            for (weight, out) in [
+                (&weights.q, &scratch.qg),
+                (&weights.k, &scratch.k),
+                (&weights.v, &scratch.v),
+            ] {
+                self.encode_w_a8_prefill_matmul(
+                    encoder,
+                    total,
+                    weight,
+                    &scratch.w4a8_codes,
+                    &scratch.w4a8_scales,
+                    out,
+                    false,
+                )?;
+            }
         } else if qkv_all_affine_q4
             && !self.takes_w4a8_matrix(
                 encoder,
@@ -20466,26 +22396,57 @@ impl Model {
                         )?;
                     }
                 } else {
-                    self.matmul(
+                    self.encode_gdn_narrow_ab_shared_f16(
                         encoder,
                         scratch,
-                        &scratch.normed,
                         &weights.in_proj_a,
-                        &scratch.gate_a,
-                        total,
-                        path,
-                    )?;
-                    self.matmul(
-                        encoder,
-                        scratch,
-                        &scratch.normed,
                         &weights.in_proj_b,
-                        &scratch.gate_b,
                         total,
                         path,
                     )?;
                 }
             }
+        } else if config.hidden_size.is_multiple_of(metal::nn::Q4_GROUP)
+            && self.takes_w_a8_prefill(encoder, scratch, path, total, &weights.in_proj_qkv)
+            && self.takes_w_a8_prefill(encoder, scratch, path, total, &weights.in_proj_z)
+        {
+            metal::nn::encode_rmsnorm_to_i8_g64(
+                encoder,
+                total,
+                config.hidden_size,
+                config.rms_norm_eps,
+                &scratch.x,
+                &weights.input_layernorm,
+                &scratch.w4a8_codes,
+                &scratch.w4a8_scales,
+                Some(&scratch.normed),
+            )?;
+            self.encode_w_a8_prefill_matmul(
+                encoder,
+                total,
+                &weights.in_proj_qkv,
+                &scratch.w4a8_codes,
+                &scratch.w4a8_scales,
+                &scratch.conv_in,
+                false,
+            )?;
+            self.encode_w_a8_prefill_matmul(
+                encoder,
+                total,
+                &weights.in_proj_z,
+                &scratch.w4a8_codes,
+                &scratch.w4a8_scales,
+                &scratch.z,
+                false,
+            )?;
+            self.encode_gdn_narrow_ab_shared_f16(
+                encoder,
+                scratch,
+                &weights.in_proj_a,
+                &weights.in_proj_b,
+                total,
+                path,
+            )?;
         } else if weights.in_proj_qkv.has_affine_q4()
             && weights.in_proj_z.has_affine_q4()
             && weights.in_proj_a.has_affine_q4()
@@ -23608,6 +25569,10 @@ mod block_kernel_tests {
 
 #[cfg(all(test, feature = "device-tests"))]
 mod zero_copy_mmap_tests {
+    /// Serializes tests that mutate the process-global `ACTIVE_W4A8_PREFILL`
+    /// atomic via `Model::set_activation_format` so parallel test threads do
+    /// not race on `super::active_w4a8_prefill()`.
+    static ACTIVE_W4A8_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     use super::{quantized, upload_slice, ShardBuffers};
     use crate::weights::{
         Index, IndexMetadata, Quantization, Weights, QUANT_BITS, QUANT_GROUP, QUANT_MODE,
@@ -24861,14 +26826,18 @@ mod zero_copy_mmap_tests {
             out: out_features,
             input: in_features,
             incoherence: None,
-            mxu: Some(std::sync::Arc::new(mxu_affine)),
+            mxu: Some(std::sync::Arc::new(super::RepackedWeight::MxuQ4(
+                mxu_affine,
+            ))),
         };
         let mxu_only = super::QuantizedBuffer {
             storage: super::WeightStorage::MxuOnlyQ4,
             out: out_features,
             input: in_features,
             incoherence: None,
-            mxu: Some(std::sync::Arc::new(mxu_only_weight)),
+            mxu: Some(std::sync::Arc::new(super::RepackedWeight::MxuQ4(
+                mxu_only_weight,
+            ))),
         };
 
         let ws_bytes = (64 * in_features * 2)
@@ -25156,6 +27125,9 @@ mod zero_copy_mmap_tests {
 
     #[test]
     fn batch_speculative_c2_int8_deferred_gdn_and_split_tree_matches_single_lane_ref() {
+        let _w4a8_guard = ACTIVE_W4A8_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // `W = 9` (`9 * 6 = 54 <= 64`, `q_blocks = 1`) and `W = 16` (`16 * 6 = 96`, `q_blocks = 2`)
         // with `hidden = 1024 >= W4A8_MIN_IN_FEATURES` and `vocab = 256 > W4A8_MAX_EXACT_OUT_FEATURES`
         // both route through MXU `W4A8` + `qzba_mxu_plain` + `gdn_bf16_deferred_prep_zskip` +
@@ -27449,6 +29421,9 @@ mod zero_copy_mmap_tests {
 
     #[test]
     fn bf16_auto_enables_w4a16_mxu_while_auto_keeps_w4a8_and_prefill_routes_cleanly() {
+        let _w4a8_guard = ACTIVE_W4A8_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("genie-w4a16-bf16-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create test dir");
@@ -27941,5 +29916,811 @@ mod zero_copy_mmap_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn required_qwen3_5_kernels_include_q5_tensor_skinny_and_splitk_pipelines() {
+        use super::{nn, required_qwen3_5_kernels};
+        let tensor_kernels = required_qwen3_5_kernels(nn::HardwareTier::TensorOps);
+        for expected in [
+            "q5_matmul_row",
+            "q5_matmul_skinny",
+            "q5_matmul_tensor",
+            "q5_matmul_tensor_m64",
+            "q5_matmul_sg_tensor_sk4_r8",
+            "q5_matmul_sg_tensor_sk8_r8",
+            "q5_matmul_sg_tensor_sk4_m16",
+            "q5_matmul_sg_tensor_sk8_m16",
+            "q5_matmul_sg_tensor_sk4_m32",
+            "q5_matmul_sg_tensor_sk4_r32",
+            "q5_matmul_sg_tensor_sk8_r32",
+            "q5_matmul_sg_tensor_m16_sk8_part",
+        ] {
+            assert!(
+                tensor_kernels.contains(&expected),
+                "TensorOps kernel list missing Q5G64 kernel {expected}"
+            );
+        }
+
+        for tier in [nn::HardwareTier::HalfMma, nn::HardwareTier::BaselineMma] {
+            let kernels = required_qwen3_5_kernels(tier);
+            for expected in ["q5_matmul_row", "q5_matmul_skinny", "q5_matmul_mma"] {
+                assert!(
+                    kernels.contains(&expected),
+                    "{tier:?} kernel list missing Q5G64 kernel {expected}"
+                );
+            }
+        }
+    }
+
+    fn write_tiny_q4_mrope_checkpoint(dir: &std::path::Path) {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+
+        let hidden = 512usize;
+        let intermediate = 512usize;
+        let vocab = 256usize;
+        let attn_q_heads = 4usize;
+        let attn_kv_heads = 2usize;
+        let attn_head_dim = 128usize;
+        let k_heads = 2usize;
+        let k_head_dim = 128usize;
+        let v_heads = 4usize;
+        let v_head_dim = 128usize;
+        let conv_dim = 2 * k_heads * k_head_dim + v_heads * v_head_dim;
+
+        struct MiniShard {
+            entries: serde_json::Map<String, serde_json::Value>,
+            payload: Vec<u8>,
+        }
+        impl MiniShard {
+            fn new() -> Self {
+                let mut entries = serde_json::Map::new();
+                entries.insert(
+                    "__metadata__".to_string(),
+                    serde_json::json!({"format": "mlx"}),
+                );
+                Self {
+                    entries,
+                    payload: Vec::new(),
+                }
+            }
+            fn push_raw(&mut self, key: &str, dtype: &str, shape: Vec<usize>, raw: &[u8]) {
+                let rem = self.payload.len() % 16;
+                if rem != 0 {
+                    self.payload.resize(self.payload.len() + (16 - rem), 0);
+                }
+                let start = self.payload.len();
+                self.payload.extend_from_slice(raw);
+                let end = self.payload.len();
+                self.entries.insert(
+                    key.to_string(),
+                    serde_json::json!({
+                        "dtype": dtype,
+                        "shape": shape,
+                        "data_offsets": [start, end]
+                    }),
+                );
+            }
+            fn push_bf16(&mut self, key: &str, shape: Vec<usize>, vals: &[f32]) {
+                let raw: Vec<u8> = vals
+                    .iter()
+                    .flat_map(|&v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+                    .collect();
+                self.push_raw(key, "BF16", shape, &raw);
+            }
+            fn push_f32(&mut self, key: &str, shape: Vec<usize>, vals: &[f32]) {
+                let raw: Vec<u8> = vals.iter().flat_map(|&v| v.to_le_bytes()).collect();
+                self.push_raw(key, "F32", shape, &raw);
+            }
+            fn push_q4(&mut self, base: &str, out: usize, inp: usize, seed: u64) {
+                let groups = inp / 64;
+                let words = inp / 8;
+                let mut state = seed | 1;
+                let mut packed = Vec::with_capacity(out * words * 4);
+                for _ in 0..(out * words) {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    packed.extend_from_slice(&((state >> 32) as u32).to_le_bytes());
+                }
+                let mut scales = Vec::with_capacity(out * groups * 2);
+                let mut biases = Vec::with_capacity(out * groups * 2);
+                for r in 0..out {
+                    for g in 0..groups {
+                        let s = 0.002 + ((r * 11 + g * 5) % 17) as f32 * 0.0002;
+                        let b = -7.5 * s + (((r * 3 + g) % 11) as f32 - 5.0) * 0.0002;
+                        scales.extend_from_slice(&((s.to_bits() >> 16) as u16).to_le_bytes());
+                        biases.extend_from_slice(&((b.to_bits() >> 16) as u16).to_le_bytes());
+                    }
+                }
+                self.push_raw(&format!("{base}.weight"), "U32", vec![out, words], &packed);
+                self.push_raw(
+                    &format!("{base}.scales"),
+                    "BF16",
+                    vec![out, groups],
+                    &scales,
+                );
+                self.push_raw(
+                    &format!("{base}.biases"),
+                    "BF16",
+                    vec![out, groups],
+                    &biases,
+                );
+            }
+        }
+
+        let mut sb = MiniShard::new();
+        sb.push_q4("language_model.model.embed_tokens", vocab, hidden, 901);
+        sb.push_q4("language_model.lm_head", vocab, hidden, 902);
+        let norm_vals: Vec<f32> = (0..hidden).map(|i| 0.9 + (i % 7) as f32 * 0.02).collect();
+        sb.push_bf16("language_model.model.norm.weight", vec![hidden], &norm_vals);
+
+        let l0 = "language_model.model.layers.0";
+        sb.push_bf16(
+            &format!("{l0}.input_layernorm.weight"),
+            vec![hidden],
+            &norm_vals,
+        );
+        sb.push_bf16(
+            &format!("{l0}.post_attention_layernorm.weight"),
+            vec![hidden],
+            &norm_vals,
+        );
+        sb.push_q4(
+            &format!("{l0}.linear_attn.in_proj_qkv"),
+            conv_dim,
+            hidden,
+            911,
+        );
+        sb.push_q4(
+            &format!("{l0}.linear_attn.in_proj_z"),
+            v_heads * v_head_dim,
+            hidden,
+            912,
+        );
+        sb.push_q4(&format!("{l0}.linear_attn.in_proj_a"), v_heads, hidden, 913);
+        sb.push_q4(&format!("{l0}.linear_attn.in_proj_b"), v_heads, hidden, 914);
+        sb.push_q4(
+            &format!("{l0}.linear_attn.out_proj"),
+            hidden,
+            v_heads * v_head_dim,
+            915,
+        );
+        let conv_vals: Vec<f32> = (0..conv_dim * 4)
+            .map(|i| (((i * 5 + 3) % 17) as f32 - 8.0) * 0.03)
+            .collect();
+        sb.push_bf16(
+            &format!("{l0}.linear_attn.conv1d.weight"),
+            vec![conv_dim, 4, 1],
+            &conv_vals,
+        );
+        let gdn_head_norm: Vec<f32> = (0..v_head_dim)
+            .map(|i| 0.95 + (i % 5) as f32 * 0.02)
+            .collect();
+        sb.push_bf16(
+            &format!("{l0}.linear_attn.norm.weight"),
+            vec![v_head_dim],
+            &gdn_head_norm,
+        );
+        sb.push_f32(
+            &format!("{l0}.linear_attn.A_log"),
+            vec![v_heads],
+            &[-1.1, -0.8, -1.0, -0.9],
+        );
+        sb.push_f32(
+            &format!("{l0}.linear_attn.dt_bias"),
+            vec![v_heads],
+            &[0.1, -0.05, 0.08, -0.03],
+        );
+        sb.push_q4(&format!("{l0}.mlp.gate_proj"), intermediate, hidden, 921);
+        sb.push_q4(&format!("{l0}.mlp.up_proj"), intermediate, hidden, 922);
+        sb.push_q4(&format!("{l0}.mlp.down_proj"), hidden, intermediate, 923);
+
+        let l1 = "language_model.model.layers.1";
+        sb.push_bf16(
+            &format!("{l1}.input_layernorm.weight"),
+            vec![hidden],
+            &norm_vals,
+        );
+        sb.push_bf16(
+            &format!("{l1}.post_attention_layernorm.weight"),
+            vec![hidden],
+            &norm_vals,
+        );
+        sb.push_q4(
+            &format!("{l1}.self_attn.q_proj"),
+            attn_q_heads * attn_head_dim * 2,
+            hidden,
+            931,
+        );
+        sb.push_q4(
+            &format!("{l1}.self_attn.k_proj"),
+            attn_kv_heads * attn_head_dim,
+            hidden,
+            932,
+        );
+        sb.push_q4(
+            &format!("{l1}.self_attn.v_proj"),
+            attn_kv_heads * attn_head_dim,
+            hidden,
+            933,
+        );
+        sb.push_q4(
+            &format!("{l1}.self_attn.o_proj"),
+            hidden,
+            attn_q_heads * attn_head_dim,
+            934,
+        );
+        let qk_norm: Vec<f32> = (0..attn_head_dim)
+            .map(|i| 0.9 + (i % 5) as f32 * 0.02)
+            .collect();
+        sb.push_bf16(
+            &format!("{l1}.self_attn.q_norm.weight"),
+            vec![attn_head_dim],
+            &qk_norm,
+        );
+        sb.push_bf16(
+            &format!("{l1}.self_attn.k_norm.weight"),
+            vec![attn_head_dim],
+            &qk_norm,
+        );
+        sb.push_q4(&format!("{l1}.mlp.gate_proj"), intermediate, hidden, 941);
+        sb.push_q4(&format!("{l1}.mlp.up_proj"), intermediate, hidden, 942);
+        sb.push_q4(&format!("{l1}.mlp.down_proj"), hidden, intermediate, 943);
+
+        let header = serde_json::to_vec(&serde_json::Value::Object(sb.entries)).unwrap();
+        let mut st_bytes = Vec::with_capacity(8 + header.len() + sb.payload.len());
+        st_bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        st_bytes.extend_from_slice(&header);
+        st_bytes.extend_from_slice(&sb.payload);
+        std::fs::write(dir.join("model.safetensors"), &st_bytes).unwrap();
+
+        let config = serde_json::json!({
+            "architectures": ["Qwen3_5ForConditionalGeneration"],
+            "model_type": "qwen3_5",
+            "quantization": { "group_size": 64, "bits": 4 },
+            "text_config": {
+                "model_type": "qwen3_5_text",
+                "hidden_size": hidden,
+                "intermediate_size": intermediate,
+                "num_hidden_layers": 2,
+                "num_attention_heads": attn_q_heads,
+                "num_key_value_heads": attn_kv_heads,
+                "head_dim": attn_head_dim,
+                "full_attention_interval": 2,
+                "linear_num_key_heads": k_heads,
+                "linear_key_head_dim": k_head_dim,
+                "linear_num_value_heads": v_heads,
+                "linear_value_head_dim": v_head_dim,
+                "linear_conv_kernel_dim": 4,
+                "attention_bias": false,
+                "attn_output_gate": true,
+                "rms_norm_eps": 1e-6,
+                "vocab_size": vocab,
+                "max_position_embeddings": 2048,
+                "tie_word_embeddings": false,
+                "rope_parameters": {
+                    "rope_type": "default",
+                    "rope_theta": 10000000.0,
+                    "partial_rotary_factor": 0.25,
+                    "mrope_section": [6, 5, 5],
+                    "mrope_interleaved": true
+                }
+            }
+        });
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::to_string_pretty(&config).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn open_with_skip_lm_head_repack_preserves_q5_pipelines_and_lm_head_gather() {
+        use super::{nn, GpuError, Model, ModelError, OpenOptions};
+        let _w4a8_guard = ACTIVE_W4A8_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let dir = std::env::temp_dir().join(format!(
+            "genie-qwen35-skip-lm-head-repack-{}",
+            std::process::id()
+        ));
+        write_tiny_q4_mrope_checkpoint(&dir);
+
+        let mut model_skip = match Model::open_with_options(
+            &dir,
+            OpenOptions::new(64).with_skip_lm_head_repack(true),
+        ) {
+            Ok(model) => model,
+            Err(ModelError::Gpu(GpuError::NoDevice)) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                panic!("failed to open synthetic checkpoint with skip_lm_head_repack: {err}");
+            }
+        };
+
+        // Verify Q5G64 skinny + TensorOps + split-K pipelines compiled on this device.
+        assert!(
+            model_skip.device().supports_q5_skinny(),
+            "q5_matmul_skinny must be resident on open Model device"
+        );
+        if model_skip.device().supports_tensor_matmul() {
+            assert!(
+                model_skip.device().supports_q5_tensor_matmul(),
+                "q5_matmul_tensor / q5_matmul_tensor_m64 must be resident on TensorOps devices"
+            );
+            assert!(
+                model_skip
+                    .device()
+                    .max_threads_per_threadgroup("q5_matmul_sg_tensor_sk4_r8")
+                    .is_some(),
+                "q5_matmul_sg_tensor_sk4_r8 must be resident on TensorOps devices"
+            );
+        }
+
+        // Trigger MXU weight preparation on both `skip_lm_head_repack = true`
+        // and `skip_lm_head_repack = false` and compare residency + gather parity.
+        model_skip.set_activation_format(nn::ActivationFormat::Auto);
+        assert!(
+            model_skip.lm_head().mxu().is_none(),
+            "skip_lm_head_repack=true must skip lm_head MXU repacking"
+        );
+
+        let mut model_full =
+            Model::open_with_options(&dir, OpenOptions::new(64).with_skip_lm_head_repack(false))
+                .expect("default open succeeds");
+        model_full.set_activation_format(nn::ActivationFormat::Auto);
+        if model_full.device().supports_w4a8_mxu() {
+            assert!(
+                model_full.lm_head().mxu().is_some(),
+                "control: skip_lm_head_repack=false must repack eligible lm_head on MXU devices"
+            );
+            assert!(
+                model_skip.resident_bytes().own < model_full.resident_bytes().own,
+                "skip_lm_head_repack=true must reduce resident own bytes"
+            );
+        }
+
+        let token_ids = [1u32, 7, 42];
+        let mut tok_skip = model_skip.device().buffer(token_ids.len() * 4).unwrap();
+        tok_skip.write_u32(&token_ids).unwrap();
+        let out_skip = model_skip
+            .device()
+            .buffer(token_ids.len() * model_skip.config().hidden_size * 4)
+            .unwrap();
+        let enc = model_skip.device().encode().unwrap();
+        model_skip
+            .encode_lm_head_gather(&enc, &tok_skip, &out_skip, token_ids.len())
+            .expect("lm_head embed_gather works without MXU repack");
+        enc.finish().unwrap();
+        let gathered_skip = out_skip.read_f32().unwrap();
+
+        let mut tok_full = model_full.device().buffer(token_ids.len() * 4).unwrap();
+        tok_full.write_u32(&token_ids).unwrap();
+        let out_full = model_full
+            .device()
+            .buffer(token_ids.len() * model_full.config().hidden_size * 4)
+            .unwrap();
+        let enc_full = model_full.device().encode().unwrap();
+        model_full
+            .encode_lm_head_gather(&enc_full, &tok_full, &out_full, token_ids.len())
+            .expect("control lm_head embed_gather succeeds");
+        enc_full.finish().unwrap();
+        let gathered_full = out_full.read_f32().unwrap();
+
+        assert_eq!(gathered_skip, gathered_full);
+        assert!(gathered_skip.iter().all(|v| v.is_finite()));
+        assert!(gathered_skip.iter().any(|&v| v != 0.0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn post_norm_chunked_visual_and_ane_retry_capture_without_full_logits() {
+        use super::{
+            Arc, Buffer, Encoder, GpuError, Model, ModelError, OpenOptions, BLOCK_ROWS_LIMIT,
+        };
+        use crate::ane_ffn::AneFfnExecutor;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let _w4a8_guard = ACTIVE_W4A8_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        struct FailingAneOnce {
+            retired: AtomicBool,
+            attempts: AtomicUsize,
+        }
+
+        impl crate::ane_ffn::AneFfnExecutor for FailingAneOnce {
+            fn splits(&self, rows: usize) -> bool {
+                rows >= 2
+            }
+            fn gpu_channels(&self) -> usize {
+                256
+            }
+            fn begin_block(&self) -> Result<(), crate::ane_ffn::AneFfnError> {
+                self.attempts.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            fn encode_input(
+                &self,
+                _encoder: &Encoder,
+                _layer: usize,
+                _normed: &Buffer,
+                _rows: usize,
+            ) -> Result<(), crate::ane_ffn::AneFfnError> {
+                Ok(())
+            }
+            fn encode_stage(
+                &self,
+                _encoder: &Encoder,
+                _next: usize,
+            ) -> Result<(), crate::ane_ffn::AneFfnError> {
+                Ok(())
+            }
+            fn encode_join(
+                &self,
+                _encoder: &Encoder,
+                _output: &Buffer,
+                _rows: usize,
+            ) -> Result<(), crate::ane_ffn::AneFfnError> {
+                Ok(())
+            }
+            fn enqueue(&self) -> Result<(), crate::ane_ffn::AneFfnError> {
+                Ok(())
+            }
+            fn finish(&self) -> Result<(), crate::ane_ffn::AneFfnError> {
+                Err(crate::ane_ffn::AneFfnError(
+                    "injected ANE failure for retry idempotence test".to_string(),
+                ))
+            }
+            fn retire(&self, _reason: &str) {
+                self.retired.store(true, Ordering::Relaxed);
+            }
+            fn retired(&self) -> bool {
+                self.retired.load(Ordering::Relaxed)
+            }
+            fn reason(&self) -> Option<String> {
+                self.retired().then(|| "injected ANE failure".to_string())
+            }
+            fn describe(&self) -> String {
+                "FailingAneOnce".to_string()
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "genie-qwen35-post-norm-capture-{}",
+            std::process::id()
+        ));
+        write_tiny_q4_mrope_checkpoint(&dir);
+
+        let mut model = match Model::open_with_options(
+            &dir,
+            OpenOptions::new(1056).with_skip_lm_head_repack(true),
+        ) {
+            Ok(model) => model,
+            Err(ModelError::Gpu(GpuError::NoDevice)) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                panic!("failed to open synthetic checkpoint: {err}");
+            }
+        };
+        let hidden = model.config().hidden_size;
+
+        // 1. Out-of-bounds destination buffer is refused before mutating position.
+        let too_small = model.device().buffer(hidden * 4).unwrap();
+        let err = model
+            .forward_block_post_norm(&[1, 2, 3], &too_small, 0)
+            .expect_err("undersized dst must be rejected");
+        assert!(matches!(
+            err,
+            ModelError::Gpu(GpuError::RangeOutOfBounds { .. })
+        ));
+        assert_eq!(model.position(), 0, "refusal must leave position unchanged");
+
+        // 2. Compare chunked `forward_block_post_norm` against reference pre-norm
+        // capture + explicit `final_norm` on the same 12 tokens.
+        let tokens_12: Vec<u32> = (1..=12).collect();
+        let ref_dst = model.device().buffer(tokens_12.len() * hidden * 4).unwrap();
+        model
+            .forward_block_post_norm(&tokens_12, &ref_dst, 0)
+            .expect("single-chunk post_norm succeeds");
+        assert_eq!(model.position(), tokens_12.len());
+        assert!(
+            model
+                .block
+                .as_ref()
+                .expect("block scratch")
+                .scratch
+                .logits
+                .len()
+                <= 1,
+            "forward_block_post_norm must keep alloc_full_logits=false"
+        );
+        let ref_single = ref_dst.read_f32().unwrap();
+
+        // Also cross-check against `capture_hidden` on the last layer + host RMSNorm.
+        model.reset();
+        let last_layer = model.config().num_hidden_layers - 1;
+        model
+            .capture_hidden(&[last_layer], tokens_12.len())
+            .unwrap();
+        model.forward_block_state_only(&tokens_12).unwrap();
+        let captured_pre = model
+            .captured()
+            .unwrap()
+            .slot(last_layer)
+            .unwrap()
+            .read_f32()
+            .unwrap();
+        model.clear_capture();
+        let norm_w = model.final_norm().read_f32().unwrap();
+        let eps = model.config().rms_norm_eps;
+        let mut host_post = vec![0.0f32; tokens_12.len() * hidden];
+        for r in 0..tokens_12.len() {
+            let row = &captured_pre[r * hidden..(r + 1) * hidden];
+            let ms: f64 = row
+                .iter()
+                .map(|&v| f64::from(v) * f64::from(v))
+                .sum::<f64>()
+                / hidden as f64;
+            let inv = (ms + f64::from(eps)).sqrt().recip();
+            for c in 0..hidden {
+                host_post[r * hidden + c] = (f64::from(row[c]) * inv * f64::from(norm_w[c])) as f32;
+            }
+        }
+        let norm_err = ref_single
+            .iter()
+            .zip(host_post.iter())
+            .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+        assert!(
+            norm_err < 1e-4,
+            "forward_block_post_norm diverged from final_norm(captured_pre): max_abs={norm_err}"
+        );
+
+        // 3. Multi-chunk write at non-zero `dst_row_offset` (5 + 7 = 12 rows):
+        // first on clean GPU, then with injected ANE failure on chunk 0.
+        // The ANE-retried run must match the clean GPU chunked run bit-for-bit,
+        // and agree with the 12-row single-chunk run within FP16 TensorOps tolerance.
+        model.reset();
+        let clean_chunked_dst = model.device().buffer(tokens_12.len() * hidden * 4).unwrap();
+        model
+            .forward_block_post_norm(&tokens_12[..5], &clean_chunked_dst, 0)
+            .expect("clean chunk 0 succeeds");
+        model
+            .forward_block_post_norm(&tokens_12[5..], &clean_chunked_dst, 5)
+            .expect("clean chunk 1 at dst_row_offset=5 succeeds");
+        let clean_chunked = clean_chunked_dst.read_f32().unwrap();
+
+        model.reset();
+        let ane_lane = Arc::new(FailingAneOnce {
+            retired: AtomicBool::new(false),
+            attempts: AtomicUsize::new(0),
+        });
+        model.install_ane_ffn(Arc::clone(&ane_lane) as Arc<dyn crate::ane_ffn::AneFfnExecutor>);
+        let chunked_dst = model.device().buffer(tokens_12.len() * hidden * 4).unwrap();
+        model
+            .forward_block_post_norm(&tokens_12[..5], &chunked_dst, 0)
+            .expect("chunk 0 succeeds after ANE retry");
+        assert!(ane_lane.retired(), "failing ANE lane must retire on retry");
+        assert_eq!(ane_lane.attempts.load(Ordering::Relaxed), 1);
+        model
+            .forward_block_post_norm(&tokens_12[5..], &chunked_dst, 5)
+            .expect("chunk 1 at dst_row_offset=5 succeeds");
+        let chunked_vals = chunked_dst.read_f32().unwrap();
+        let ane_retry_err = clean_chunked
+            .iter()
+            .zip(chunked_vals.iter())
+            .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+        assert!(
+            ane_retry_err < 1e-6,
+            "ANE-retried post_norm diverged from clean GPU chunked run: max_abs={ane_retry_err}"
+        );
+        let chunk_err = ref_single
+            .iter()
+            .zip(chunked_vals.iter())
+            .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+        assert!(
+            chunk_err < 2e-2,
+            "chunked (5+7) post_norm diverged from single-chunk (12) ref: max_abs={chunk_err}"
+        );
+
+        // 4. Multi-chunk auto-splitting for `T > BLOCK_ROWS_LIMIT` (`1030` tokens).
+        model.reset();
+        let long_tokens: Vec<u32> = (0..1030u32).map(|i| (i % 200) + 1).collect();
+        let long_dst = model
+            .device()
+            .buffer(long_tokens.len() * hidden * 4)
+            .unwrap();
+        model
+            .forward_block_post_norm(&long_tokens, &long_dst, 0)
+            .expect("T > BLOCK_ROWS_LIMIT auto-chunked post_norm succeeds");
+        assert_eq!(model.position(), long_tokens.len());
+        assert!(
+            model.block.as_ref().expect("block scratch").rows <= BLOCK_ROWS_LIMIT,
+            "auto-chunked post_norm must bound block scratch to <= BLOCK_ROWS_LIMIT"
+        );
+        assert!(
+            model
+                .block
+                .as_ref()
+                .expect("block scratch")
+                .scratch
+                .logits
+                .len()
+                <= 1,
+            "T > 1024 post_norm must keep alloc_full_logits=false"
+        );
+        let long_vals = long_dst.read_f32().unwrap();
+        assert!(long_vals.iter().all(|v| v.is_finite()));
+        // Tail rows past `BLOCK_ROWS_LIMIT` must be written (non-zero).
+        assert!(long_vals[BLOCK_ROWS_LIMIT * hidden..]
+            .iter()
+            .any(|&v| v != 0.0));
+
+        // 5. Visual block post-norm capture + ANE-retry idempotence.
+        model.reset();
+        let vis_tokens = [10u32, 200, 200, 11];
+        let positions: Vec<[u32; 3]> = vec![[0, 0, 0], [1, 0, 0], [1, 0, 1], [2, 2, 2]];
+        let vis_vals: Vec<f32> = (0..2 * hidden)
+            .map(|i| ((i % 19) as f32 - 9.0) * 0.05)
+            .collect();
+        let mut vis_buf = model.device().buffer(2 * hidden * 4).unwrap();
+        vis_buf.write_f32(&vis_vals).unwrap();
+        let vis_ref_dst = model
+            .device()
+            .buffer(vis_tokens.len() * hidden * 4)
+            .unwrap();
+        model
+            .forward_visual_block_post_norm(&vis_tokens, &positions, &vis_buf, 1, &vis_ref_dst, 0)
+            .expect("visual post_norm succeeds on GPU");
+        let vis_ref = vis_ref_dst.read_f32().unwrap();
+        assert!(vis_ref.iter().all(|v| v.is_finite()));
+        assert!(vis_ref.iter().any(|&v| v != 0.0));
+
+        // Re-run with injected ANE failure and non-zero `dst_row_offset = 2`!
+        model.reset();
+        let ane_vis = Arc::new(FailingAneOnce {
+            retired: AtomicBool::new(false),
+            attempts: AtomicUsize::new(0),
+        });
+        model.install_ane_ffn(Arc::clone(&ane_vis) as Arc<dyn crate::ane_ffn::AneFfnExecutor>);
+        let padded_vis_dst = model
+            .device()
+            .buffer((vis_tokens.len() + 2) * hidden * 4)
+            .unwrap();
+        model
+            .forward_visual_block_post_norm(
+                &vis_tokens,
+                &positions,
+                &vis_buf,
+                1,
+                &padded_vis_dst,
+                2,
+            )
+            .expect("visual post_norm succeeds after ANE retry");
+        assert!(
+            ane_vis.retired(),
+            "failing ANE lane must retire on visual retry"
+        );
+        let got_vis = padded_vis_dst.read_f32().unwrap();
+        let vis_err = vis_ref
+            .iter()
+            .zip(got_vis[2 * hidden..].iter())
+            .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+        assert!(
+            vis_err < 1e-5,
+            "visual ANE-retried post_norm at dst_row_offset=2 diverged: max_abs={vis_err}"
+        );
+
+        // 6. `forward_block_post_norm_with_tail` invokes `tail` inside the same
+        //    command buffer with `dst_view` and keeps `alloc_full_logits = false`.
+        model.reset();
+        let tail_dst = model.device().buffer(tokens_12.len() * hidden * 4).unwrap();
+        let tail_copy = model.device().buffer(tokens_12.len() * hidden * 4).unwrap();
+        let tail_calls = AtomicUsize::new(0);
+        model
+            .forward_block_post_norm_with_tail(&tokens_12, &tail_dst, 0, |enc, dst_view| {
+                tail_calls.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(dst_view.len(), tokens_12.len() * hidden * 4);
+                metal::nn::encode_gdn_copy_f32_at(
+                    enc,
+                    dst_view,
+                    0,
+                    &tail_copy,
+                    tokens_12.len() * hidden,
+                )
+            })
+            .expect("forward_block_post_norm_with_tail succeeds");
+        assert_eq!(tail_calls.load(Ordering::Relaxed), 1);
+        assert!(
+            model
+                .block
+                .as_ref()
+                .expect("block scratch")
+                .scratch
+                .logits
+                .len()
+                <= 1,
+            "forward_block_post_norm_with_tail must keep alloc_full_logits=false"
+        );
+        let tail_got = tail_dst.read_f32().unwrap();
+        let tail_copied = tail_copy.read_f32().unwrap();
+        assert_eq!(
+            tail_got, tail_copied,
+            "tail closure must observe post-final_norm hidden states inside the same command buffer"
+        );
+        let ref_vals = ref_dst.read_f32().unwrap();
+        let tail_err = ref_vals
+            .iter()
+            .zip(tail_got.iter())
+            .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+        assert!(
+            tail_err < 1e-6,
+            "forward_block_post_norm_with_tail diverged from forward_block_post_norm: max_abs={tail_err}"
+        );
+
+        // 7. `forward_block_post_norm_with_checkpoints` rejects chunks larger
+        //    than `BLOCK_ROWS_LIMIT` cleanly with `ModelError::Shape`.
+        model.reset();
+        let over_limit_tokens = vec![10u32; BLOCK_ROWS_LIMIT + 1];
+        let err = model
+            .forward_block_post_norm_with_checkpoints(
+                &over_limit_tokens,
+                &tail_dst,
+                0,
+                crate::state_codec::CachedStateFormat::Exact,
+                &[1],
+            )
+            .expect_err("chunks exceeding BLOCK_ROWS_LIMIT must be rejected");
+        assert!(
+            matches!(err, ModelError::Shape(ref msg) if msg.contains("BLOCK_ROWS_LIMIT") || msg.contains(&BLOCK_ROWS_LIMIT.to_string())),
+            "expected ModelError::Shape mentioning chunk limit, got {err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn required_qwen3_5_kernels_include_w5a8_planar_and_apple8_q8_wide_pipelines() {
+        use super::{nn, required_qwen3_5_kernels};
+        let tensor_kernels = required_qwen3_5_kernels(nn::HardwareTier::TensorOps);
+        for required in [
+            nn::Q5_MATMUL_TENSOR_W5A8_KERNEL,
+            nn::Q5_MATMUL_TENSOR_W5A8_BF16_KERNEL,
+            nn::Q5_MATMUL_TENSOR_W5A8_M64_KERNEL,
+            nn::Q5_MATMUL_TENSOR_W5A8_BF16_M64_KERNEL,
+            nn::Q5_REPACK_PLANAR_G64_KERNEL,
+            nn::Q5_PLANAR_MATMUL_TENSOR_W5A8_KERNEL,
+            nn::Q5_PLANAR_MATMUL_TENSOR_W5A8_BF16_KERNEL,
+            nn::Q5_PLANAR_MATMUL_TENSOR_W5A8_M64_KERNEL,
+            nn::Q5_PLANAR_MATMUL_TENSOR_W5A8_BF16_M64_KERNEL,
+        ] {
+            assert!(
+                tensor_kernels.contains(&required),
+                "missing TensorOps kernel {required}"
+            );
+        }
+        let half_kernels = required_qwen3_5_kernels(nn::HardwareTier::HalfMma);
+        for required in [
+            nn::Q8_DEQUANT_F16_TILED_KERNEL,
+            nn::Q8_HALF_MMA_WIDE_KERNEL,
+            nn::Q8_HALF_MMA_WIDE_BF16_KERNEL,
+            nn::F16_MATMUL_MMA_TILED_KERNEL,
+            nn::F16_MATMUL_MMA_TILED_BF16_KERNEL,
+        ] {
+            assert!(
+                half_kernels.contains(&required),
+                "missing HalfMma kernel {required}"
+            );
+        }
     }
 }
