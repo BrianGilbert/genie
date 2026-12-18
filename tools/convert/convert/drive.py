@@ -21,6 +21,7 @@ import hashlib
 import importlib
 import json
 import shutil
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -1885,6 +1886,20 @@ def convert_model(
     )
     config = load_config(source / "config.json")
     adapter = resolve_model_adapter(config)
+    if (
+        validated_source_repo is None
+        and not (
+            isinstance(source_dir, str) and _looks_like_hf_repo(source_dir.strip())
+        )
+        and adapter.default_source_repo is not None
+    ):
+        print(
+            "warning: local source directory has no --source-repo; attributing model card "
+            f"provenance to {adapter.default_source_repo}. Pass --source-repo "
+            "<owner>/<repo> for fine-tuned or derived checkpoints.",
+            file=sys.stderr,
+        )
+        source_label = adapter.default_source_repo
     text_cfg = text_config_of(config)
     num_hidden_layers = int(text_cfg["num_hidden_layers"])
 
@@ -2356,12 +2371,15 @@ def convert_model(
         mtp=mtp_meta,
         preserve_sensitive=preserve_sensitive,
         method=method,
+        source_repo=source_label,
     )
     (out / PROFILE_NAME).write_text(
         json.dumps(profile, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
 
     source_license, source_license_link = extract_source_license(source)
+    if source_license is None and adapter.default_license is not None:
+        source_license = adapter.default_license
     spec_license: str | None = None
     spec_license_link: str | None = None
     if resolved_speculator is not None:

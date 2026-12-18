@@ -26,6 +26,13 @@ from .models import (
     resolve_model_adapter_by_architecture,
     text_config_of,
 )
+from .models.clover import (
+    CLOVER_ARCHITECTURE,
+    CLOVER_CRATE_PATH,
+    CLOVER_MODEL_TYPE,
+    CLOVER_REQUIRED_TEXT_FIELDS,
+    is_clover_config,
+)
 from .models.inkling2 import (
     INKLING2_ARCHITECTURE,
     INKLING2_CRATE_PATH,
@@ -193,6 +200,7 @@ def build_profile(
     mtp: dict | None = None,
     preserve_sensitive: str | None = None,
     method: str | None = None,
+    source_repo: str | None = None,
 ) -> dict:
     """Build the CF-13 profile from the configuration and the index."""
     metadata = _metadata_of(index)
@@ -223,11 +231,17 @@ def build_profile(
     )
     if method is not None:
         profile["method"] = method
+    if source_repo is not None:
+        profile["source_repo"] = source_repo
     return profile
 
 
 __all__ = [
     "ARCHITECTURE",
+    "CLOVER_ARCHITECTURE",
+    "CLOVER_CRATE_PATH",
+    "CLOVER_MODEL_TYPE",
+    "CLOVER_REQUIRED_TEXT_FIELDS",
     "CONV_TRANSPOSE_TARGETS",
     "CRATE_PATH",
     "ConfigError",
@@ -259,6 +273,7 @@ __all__ = [
     "VISION_MODEL_TYPES",
     "build_profile",
     "classification_from_index",
+    "is_clover_config",
     "is_inkling2_config",
     "is_minicpm5_config",
     "is_qwen3_5_config",

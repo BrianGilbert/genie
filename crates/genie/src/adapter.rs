@@ -22,6 +22,21 @@ use server::engine::{
     SystemOneUsage, ToolChoiceDirective, Usage,
 };
 
+/// Detect the structured output parser format for a local model directory.
+pub fn detect_output_format(directory: &std::path::Path) -> server::parsers::OutputFormat {
+    if engine::is_clover_directory(directory) {
+        server::parsers::OutputFormat::QwenXml
+    } else if engine::is_hy4_flash_directory(directory) {
+        server::parsers::OutputFormat::Hy4Opensource
+    } else if engine::is_minicpm5_directory(directory) {
+        server::parsers::OutputFormat::MiniCpm5Xml
+    } else if engine::is_qwen4_directory(directory) {
+        server::parsers::OutputFormat::Qwen4
+    } else {
+        server::parsers::OutputFormat::QwenXml
+    }
+}
+
 /// A resident engine handle behind the server seam.
 #[derive(Debug, Clone)]
 pub struct ResidentEngine {
@@ -51,15 +66,7 @@ impl ResidentEngine {
         mlp: engine::DecodeMlp,
         options: engine::EngineOpenOptions,
     ) -> Result<Self, String> {
-        let output_format = if engine::is_hy4_flash_directory(directory) {
-            server::parsers::OutputFormat::Hy4Opensource
-        } else if engine::is_minicpm5_directory(directory) {
-            server::parsers::OutputFormat::MiniCpm5Xml
-        } else if engine::is_qwen4_directory(directory) {
-            server::parsers::OutputFormat::Qwen4
-        } else {
-            server::parsers::OutputFormat::QwenXml
-        };
+        let output_format = detect_output_format(directory);
         let inner = engine::Engine::open_with_options(directory, config, mlp, options)
             .map_err(|error| error.to_string())?;
         Ok(Self {
@@ -706,5 +713,24 @@ mod tests {
         let mut ignored = base_params;
         ignored.ignore_eos = true;
         assert!(build_request(ignored).ignore_eos);
+    }
+
+    #[test]
+    fn clover_directory_selects_qwen_xml_output_format() {
+        let dir =
+            std::env::temp_dir().join(format!("genie-adapter-clover-fmt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"clover_moe","architectures":["CloverMoeModelLM"]}"#,
+        )
+        .expect("write clover config");
+        assert!(engine::is_clover_directory(&dir));
+        assert_eq!(
+            detect_output_format(&dir),
+            server::parsers::OutputFormat::QwenXml
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
