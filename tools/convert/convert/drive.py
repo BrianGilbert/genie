@@ -61,6 +61,8 @@ from .manifest import (
     MANIFEST_PATH,
     PRESERVE_SENSITIVE_TIERS,
     Manifest,
+    ManifestError,
+    build_preserve_sensitive_rules,
     load as load_manifest,
     manifest_for_text_only,
     manifest_with_mtp,
@@ -1686,14 +1688,18 @@ def copy_runtime_files(
         )
         if not src.is_file():
             raise DriveError(f"runtime file '{name}' is missing from the source")
-        shutil.copyfile(src, out / name)
+        dst = out / name
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dst)
         copied.append(name)
     for name in optional:
         src = _resolve_runtime_source(
             source, name, use_tokenizer_compat=use_tokenizer_compat
         )
         if src.is_file():
-            shutil.copyfile(src, out / name)
+            dst = out / name
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dst)
             copied.append(name)
     return tuple(copied)
 
@@ -1744,8 +1750,36 @@ def write_mlx_config_quantization(
     return quant_block
 
 
+def _discover_num_hidden_layers(config: dict) -> int:
+    """Resolve total hidden layer count from flat or nested encoder/decoder configs."""
+    text_cfg = text_config_of(config)
+    raw = text_cfg.get("num_hidden_layers")
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    total = 0
+    found = False
+    for section_key in ("encoder_config", "decoder_config"):
+        section = config.get(section_key)
+        if isinstance(section, dict):
+            sec_layers = section.get("num_hidden_layers")
+            if isinstance(sec_layers, int) and not isinstance(sec_layers, bool):
+                total += sec_layers
+                found = True
+    if found:
+        return total
+    raise DriveError(
+        "config.json declares neither num_hidden_layers nor nested "
+        "encoder_config/decoder_config num_hidden_layers"
+    )
+
+
 def _load_source_weight_map(source: Path) -> tuple[dict[str, str], dict[str, SourceHeader]]:
-    """Read `model.safetensors.index.json` or single-file `model.safetensors`."""
+    """Read `model.safetensors.index.json` or single-file `model.safetensors`.
+
+    When `model.safetensors.index.json` is absent and `model.safetensors` is
+    present, sibling auxiliary files such as `fp8_scales.safetensors` are
+    intentionally ignored.
+    """
     index_path = source / SOURCE_INDEX_NAME
     if index_path.is_file():
         try:
@@ -1901,7 +1935,7 @@ def convert_model(
         )
         source_label = adapter.default_source_repo
     text_cfg = text_config_of(config)
-    num_hidden_layers = int(text_cfg["num_hidden_layers"])
+    num_hidden_layers = _discover_num_hidden_layers(config)
 
     if hadamard and not adapter.supports_hadamard:
         raise DriveError(
@@ -1914,8 +1948,10 @@ def convert_model(
         )
     if preserve_sensitive is not None:
         try:
-            adapter.build_preserve_sensitive_rules(preserve_sensitive)
-        except ValueError as exc:
+            build_preserve_sensitive_rules(
+                preserve_sensitive, model_type=adapter.model_type, config=config
+            )
+        except (ManifestError, ValueError) as exc:
             raise DriveError(str(exc)) from None
 
     resolved_manifest_path = (
@@ -2052,6 +2088,7 @@ def convert_model(
         rules=rules,
         num_hidden_layers=num_hidden_layers,
         allow_mtp=effective_keep_mtp,
+        config=config,
     )
     classification = precision_plan.classification
     excluded = set(classification.excluded)

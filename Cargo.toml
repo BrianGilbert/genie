@@ -5,6 +5,7 @@ members = [
     "crates/cache",
     "crates/spec",
     "crates/vision",
+    "crates/audio",
     "crates/sampling",
     "crates/server",
     "crates/genie",
@@ -18,6 +19,7 @@ members = [
     "crates/models/minicpm5",
     "crates/models/qwen4",
     "crates/models/clover",
+    "crates/models/cohere_asr_v2",
     "tools/verify",
 ]
 resolver = "2"

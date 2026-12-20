@@ -27,6 +27,7 @@
 
 pub mod activation;
 pub mod bd_gdn;
+pub mod conformer;
 pub mod cpu_coprefill;
 pub mod cross_attn;
 pub mod draft_select_tree;
@@ -62,6 +63,41 @@ pub use bd_gdn::{
     BD_GDN_CONV_FLAG_LEFT_F32, BD_GDN_CONV_FLAG_RIGHT_F32, BD_GDN_KERNELS, BD_GDN_KERNEL_STEM,
     BD_GDN_LOCAL_MEMORY_BATCHED8_F32_KERNEL, BD_GDN_LOCAL_MEMORY_F32_KERNEL,
     MAX_BD_GDN_BLOCK_TOKENS, MAX_BD_GDN_KEY_DIM, MAX_BD_GDN_LANES,
+};
+pub use conformer::{
+    conv2d_k3s2p1_out_dim, encode_bias_add_scale_residual_f32, encode_bidir_attn_bf16,
+    encode_bidir_attn_f32, encode_conformer_glu_dwconv1d_silu_f32, encode_conv1d_dilated_dense_f32,
+    encode_conv2d_dw_k3s2p1_f32, encode_conv2d_pw_k1s1_f32, encode_conv2d_sub_k3s2p1_f32,
+    encode_decode_causal_attn_online_f32, encode_decode_cross_attn_batched_f32,
+    encode_decoder_self_qkv_prep_f32, encode_gather_strided_rows_f32,
+    encode_log_softmax_gather_cols_f32, encode_masked_group_norm_f32, encode_qk_rmsnorm_rope_bf16,
+    encode_qk_rmsnorm_rope_f32, encode_qkv_split_qk_rmsnorm_rope_f32,
+    encode_self_kv_cache_write_f32, encode_swiglu_bias_f32, encode_swiglu_bias_interleaved_f32,
+    encode_swiglu_bias_interleaved_to_f16, encode_swiglu_bias_to_f16,
+    masked_group_norm_scratch_bytes, required_conformer_kernels, BiasResidualLaunch,
+    BidirAttnLaunch, BidirAttnSchedule, ConformerConvLaunch, Conv2dPwLaunch, Conv2dSubLaunch,
+    ConvActivation, DecodeCausalAttnLaunch, DecodeCrossAttnLaunch, DecoderSelfQkvPrepLaunch,
+    DilatedDenseConv1dLaunch, LogSoftmaxGatherLaunch, MaskedGroupNormLaunch, ParamDtype,
+    QkRmsNormRopeLaunch, QkvSplitQkRmsNormRopeLaunch, SelfKvCacheWriteLaunch,
+    SwigluBiasInterleavedLaunch, SwigluBiasInterleavedToF16Launch, SwigluBiasLaunch,
+    SwigluBiasToF16Launch, BIAS_ADD_SCALE_RESIDUAL_F32_KERNEL, BIDIR_ATTN_BF16_KERNEL,
+    BIDIR_ATTN_F32_KERNEL, BIDIR_ATTN_KERNELS, BIDIR_ATTN_KERNEL_STEM,
+    BIDIR_ATTN_MMA_D128_BF16_KERNEL, BIDIR_ATTN_MMA_D128_F32_KERNEL,
+    BIDIR_ATTN_MMA_D160_BF16_KERNEL, BIDIR_ATTN_MMA_D160_F32_KERNEL,
+    BIDIR_ATTN_MMA_D96_BF16_KERNEL, BIDIR_ATTN_MMA_D96_F32_KERNEL, BIDIR_ATTN_MMA_KERNELS,
+    BIDIR_ATTN_TENSOR_D128_BF16_KERNEL, BIDIR_ATTN_TENSOR_D128_F32_KERNEL,
+    BIDIR_ATTN_TENSOR_D160_BF16_KERNEL, BIDIR_ATTN_TENSOR_D160_F32_KERNEL,
+    BIDIR_ATTN_TENSOR_D96_BF16_KERNEL, BIDIR_ATTN_TENSOR_D96_F32_KERNEL, BIDIR_ATTN_TENSOR_KERNELS,
+    BIDIR_ATTN_TENSOR_KERNEL_STEM, CONFORMER_GLU_DWCONV1D_SILU_F32_KERNEL, CONFORMER_KERNELS,
+    CONFORMER_KERNEL_STEM, CONV1D_DILATED_DENSE_F32_KERNEL, CONV2D_DW_K3S2P1_F32_KERNEL,
+    CONV2D_KERNELS, CONV2D_KERNEL_STEM, CONV2D_PW_K1S1_F32_KERNEL, CONV2D_SUB_K3S2P1_F32_KERNEL,
+    DECODER_SELF_QKV_PREP_F32_KERNEL, DECODE_CAUSAL_ATTN_ONLINE_F32_KERNEL,
+    DECODE_CROSS_ATTN_BATCHED_F32_KERNEL, GATHER_STRIDED_ROWS_F32_KERNEL,
+    LOG_SOFTMAX_GATHER_COLS_F32_KERNEL, MASKED_GROUP_NORM_F32_KERNEL,
+    MASKED_GROUP_NORM_SCALE_F32_KERNEL, MASKED_GROUP_NORM_SUM_F32_KERNEL,
+    MASKED_GROUP_NORM_T_BLOCK, MASKED_GROUP_NORM_VAR_F32_KERNEL,
+    QKV_SPLIT_QK_RMSNORM_ROPE_F32_KERNEL, QK_RMSNORM_ROPE_BF16_KERNEL, QK_RMSNORM_ROPE_F32_KERNEL,
+    SELF_KV_CACHE_WRITE_F32_KERNEL, SWIGLU_BIAS_F32_KERNEL, SWIGLU_BIAS_TO_F16_KERNEL,
 };
 pub use cross_attn::{
     encode_cross_attn_bf16, encode_cross_attn_f32, required_cross_attn_kernels, CrossAttnArgs,
@@ -1543,6 +1579,16 @@ impl Device {
                 }
             }
         }
+        if kernels.contains(&BIDIR_ATTN_F32_KERNEL) || kernels.contains(&BIDIR_ATTN_BF16_KERNEL) {
+            for &name in BIDIR_ATTN_KERNELS
+                .iter()
+                .chain(BIDIR_ATTN_TENSOR_KERNELS.iter())
+            {
+                if !kernels.contains(&name) && !wrapper_fallbacks.contains(&name) {
+                    wrapper_fallbacks.push(name);
+                }
+            }
+        }
         let mut pipelines = HashMap::with_capacity(kernels.len() + wrapper_fallbacks.len());
         for name in kernels.iter().chain(wrapper_fallbacks.iter()) {
             let function = if is_tensor_kernel_name(name) {
@@ -1821,6 +1867,14 @@ impl Device {
     pub fn supports_block_sparse_tensor(&self) -> bool {
         self.routing.runs(TENSOR_KERNEL_STEM)
             && BLOCK_SPARSE_TENSOR_KERNELS
+                .iter()
+                .all(|kernel| self.pipelines.contains_key(kernel))
+    }
+
+    /// Whether this device compiled the Apple10+ Metal 4 `nn_bidir_attn_tensor` pipelines.
+    pub fn supports_bidir_attn_tensor(&self) -> bool {
+        self.routing.runs(TENSOR_KERNEL_STEM)
+            && BIDIR_ATTN_TENSOR_KERNELS
                 .iter()
                 .all(|kernel| self.pipelines.contains_key(kernel))
     }
@@ -2938,6 +2992,7 @@ pub fn is_tensor_kernel_name(name: &str) -> bool {
         || MLA_TENSOR_KERNELS.contains(&name)
         || BLOCK_SPARSE_TENSOR_KERNELS.contains(&name)
         || RELPOS_ATTENTION_SPLIT_TENSOR_KERNELS.contains(&name)
+        || BIDIR_ATTN_TENSOR_KERNELS.contains(&name)
 }
 
 /// The values are the committed ones, so the pipeline runs the arithmetic the
@@ -3378,6 +3433,11 @@ impl Encoder<'_> {
         self.device.supports_block_sparse_tensor()
     }
 
+    /// Whether this device runs the Apple10+ Metal 4 `nn_bidir_attn_tensor` pipelines.
+    pub fn supports_bidir_attn_tensor(&self) -> bool {
+        self.device.supports_bidir_attn_tensor()
+    }
+
     /// Whether this device runs the Apple10 Metal 4 `attn_relpos_paged_tensor_hd128` pipeline.
     pub fn supports_relpos_paged_attention_tensor_hd128(&self) -> bool {
         self.device.supports_relpos_paged_attention_tensor_hd128()
@@ -3428,6 +3488,11 @@ impl Encoder<'_> {
     /// Whether this device runs the zero-staging Metal 4 BF16 tensor matmul.
     pub fn supports_bf16_tensor_matmul(&self) -> bool {
         self.device.supports_bf16_tensor_matmul()
+    }
+
+    /// Whether this device runs the zero-staging Metal 4 10-bit FP16-activation BF16 tensor matmul.
+    pub fn supports_bf16_f16a_tensor_matmul(&self) -> bool {
+        self.device.supports_bf16_f16a_tensor_matmul()
     }
 
     /// Whether this device compiled the fused Metal 4 ViT BF16 pipeline.
@@ -21300,6 +21365,7 @@ mod affine_q6_q8_binding_tests {
             "bf16_matmul",
             "rmsnorm",
             "gpu_keepalive_touch",
+            BIDIR_ATTN_F32_KERNEL,
         ] {
             assert!(
                 !is_tensor_kernel_name(baseline),
@@ -21307,7 +21373,7 @@ mod affine_q6_q8_binding_tests {
             );
         }
 
-        // Metal 4.0 tensor-ops kernels across all five .tensor libraries must be
+        // Metal 4.0 tensor-ops kernels across all .tensor libraries must be
         // skipped cleanly when TENSOR_METALLIB is not loaded on Metal 3 devices.
         for tensor in [
             Q4_TENSOR_KERNEL,
@@ -21315,6 +21381,7 @@ mod affine_q6_q8_binding_tests {
             "vision_seg_attention_tensor_fast_d72",
             ATTN_RELPOS_PAGED_INT8_TENSOR_GQA_SPLIT_HD128_KERNEL,
             GDN_WY_SCAN_TENSOR_C64_KERNEL,
+            BIDIR_ATTN_TENSOR_D160_BF16_KERNEL,
         ] {
             assert!(
                 is_tensor_kernel_name(tensor),
