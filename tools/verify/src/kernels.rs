@@ -64,6 +64,7 @@ mod hc_bf16_suites;
 mod metal4_tree_suites;
 mod mla_moe_suites;
 mod planar_w8a8_suites;
+mod sandwich_swa_suites;
 
 /// Every kernel verification suite supported by `genie-verify kernels`.
 pub const KERNEL_SUITES: &[&str] = &[
@@ -103,6 +104,7 @@ pub const KERNEL_SUITES: &[&str] = &[
     "cross_attn",
     "bd_gdn_coreset_verify",
     "conformer_asr",
+    "sandwich_norm_swa_attn",
 ];
 
 /// Full JSON report emitted by `genie-verify kernels`.
@@ -282,6 +284,9 @@ fn run_one_suite(name: &str, inject_perturbation: bool) -> SuiteResult {
             bd_gdn_coreset_suites::verify_bd_gdn_coreset_and_verify(inject_perturbation)
         }
         "conformer_asr" => conformer_suites::verify_conformer_asr(inject_perturbation),
+        "sandwich_norm_swa_attn" => {
+            sandwich_swa_suites::verify_sandwich_norm_swa_attn(inject_perturbation)
+        }
         other => Err(format!("unknown suite '{other}'")),
     };
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -1734,6 +1739,9 @@ fn verify_dflash(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
         dflash::BF16_MMA_M16_KERNEL,
         dflash::CONTEXT_KV_KERNEL,
         dflash::CONTEXT_KV_RING_BF16_PAIR_KERNEL,
+        dflash::DRAFT_ATTENTION_KERNEL,
+        dflash::DRAFT_ATTENTION_BF16_TENSOR_GQA4_SPLIT_HD128_KERNEL,
+        dflash::DRAFT_ATTENTION_SPLIT_REDUCE_HD128_KERNEL,
     ])?;
 
     // Case 1: f8e4m3_block_matmul
@@ -1996,12 +2004,148 @@ fn verify_dflash(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
         false,
     )?;
 
+    // Case 5: dflash_draft_attention_bf16_tensor_gqa4_split_hd128 at rows=16 and rows=32
+    let mut cases = 4usize;
+    let mut max_abs = a1.max(a2).max(a3).max(a4);
+    let mut max_rel = r1.max(r2).max(r3).max(r4);
+    let mut worst_tol_abs = 2.0e-3f32;
+    let mut worst_tol_rel = 2.0e-3f32;
+    if device.supports_tensor_matmul() {
+        let qh5 = 32usize;
+        let kvh5 = 8usize;
+        let hd5 = 128usize;
+        let ctx5 = 512usize;
+        let win5 = 512usize;
+        let repeat5 = qh5 / kvh5;
+        let rk_f32 = prng_f32(win5 * kvh5 * hd5, 1701, 0.7);
+        let rv_f32 = prng_f32(win5 * kvh5 * hd5, 1702, 0.7);
+        let rk_bits: Vec<u16> = rk_f32.iter().map(|&x| bf16_bits(x)).collect();
+        let rv_bits: Vec<u16> = rv_f32.iter().map(|&x| bf16_bits(x)).collect();
+        let rk_bf16_f32: Vec<f32> = rk_bits
+            .iter()
+            .map(|&b| f32::from_bits(u32::from(b) << 16))
+            .collect();
+        let rv_bf16_f32: Vec<f32> = rv_bits
+            .iter()
+            .map(|&b| f32::from_bits(u32::from(b) << 16))
+            .collect();
+        let rk_buf = device
+            .buffer_from_bytes(&u16_bytes(&rk_bits))
+            .map_err(|e| gpu_err("dflash split rk", e))?;
+        let rv_buf = device
+            .buffer_from_bytes(&u16_bytes(&rv_bits))
+            .map_err(|e| gpu_err("dflash split rv", e))?;
+        for &r5 in &[16usize, 32usize] {
+            for &causal in &[false, true] {
+                let mut shape5 = DraftAttentionShape::new(r5, qh5, kvh5, hd5, win5, ctx5)
+                    .map_err(|e| gpu_err("dflash split shape", e))?;
+                shape5.causal = causal;
+                let q5 = prng_f32(r5 * qh5 * hd5, 1710 + r5 as u64 + u64::from(causal), 0.7);
+                let bk5 = prng_f32(r5 * kvh5 * hd5, 1720 + r5 as u64 + u64::from(causal), 0.7);
+                let bv5 = prng_f32(r5 * kvh5 * hd5, 1730 + r5 as u64 + u64::from(causal), 0.7);
+                let q5_bf16: Vec<f32> = q5
+                    .iter()
+                    .map(|&x| f32::from_bits(u32::from(bf16_bits(x)) << 16))
+                    .collect();
+                let bk5_bf16: Vec<f32> = bk5
+                    .iter()
+                    .map(|&x| f32::from_bits(u32::from(bf16_bits(x)) << 16))
+                    .collect();
+                let bv5_bf16: Vec<f32> = bv5
+                    .iter()
+                    .map(|&x| f32::from_bits(u32::from(bf16_bits(x)) << 16))
+                    .collect();
+                let q5_buf = device
+                    .buffer_from_bytes(&f32_bytes(&q5))
+                    .map_err(|e| gpu_err("dflash split q", e))?;
+                let bk5_buf = device
+                    .buffer_from_bytes(&f32_bytes(&bk5))
+                    .map_err(|e| gpu_err("dflash split bk", e))?;
+                let bv5_buf = device
+                    .buffer_from_bytes(&f32_bytes(&bv5))
+                    .map_err(|e| gpu_err("dflash split bv", e))?;
+                let out5_buf = device
+                    .buffer(r5 * qh5 * hd5 * 4)
+                    .map_err(|e| gpu_err("dflash split out", e))?;
+                let enc = device
+                    .encode()
+                    .map_err(|e| gpu_err("dflash split enc", e))?;
+                dflash::encode_draft_attention_bf16(
+                    &enc, shape5, &q5_buf, &rk_buf, &rv_buf, &bk5_buf, &bv5_buf, &out5_buf,
+                )
+                .map_err(|e| gpu_err("dflash split encode", e))?;
+                enc.finish().map_err(|e| gpu_err("dflash split fin", e))?;
+                let mut got5 = out5_buf
+                    .read_f32()
+                    .map_err(|e| gpu_err("dflash split rd", e))?;
+                let visible = ctx5 + r5;
+                let scale5 = 1.0f64 / (hd5 as f64).sqrt();
+                let mut want5 = vec![0.0f32; r5 * qh5 * hd5];
+                for qi in 0..r5 {
+                    let row_limit = if causal { ctx5 + qi + 1 } else { visible };
+                    for h in 0..qh5 {
+                        let kvh_i = h / repeat5;
+                        let qr = &q5_bf16[(qi * qh5 + h) * hd5..(qi * qh5 + h + 1) * hd5];
+                        let mut scores = vec![0.0f64; row_limit];
+                        let mut m = f64::NEG_INFINITY;
+                        for (j, slot) in scores.iter_mut().enumerate().take(row_limit) {
+                            let kr = if j < ctx5 {
+                                &rk_bf16_f32[(j * kvh5 + kvh_i) * hd5..(j * kvh5 + kvh_i + 1) * hd5]
+                            } else {
+                                let bj = j - ctx5;
+                                &bk5_bf16[(bj * kvh5 + kvh_i) * hd5..(bj * kvh5 + kvh_i + 1) * hd5]
+                            };
+                            let mut dot = 0.0f64;
+                            for d in 0..hd5 {
+                                dot += qr[d] as f64 * kr[d] as f64;
+                            }
+                            let s = dot * scale5;
+                            *slot = s;
+                            m = m.max(s);
+                        }
+                        let mut denom = 0.0f64;
+                        for s in &mut scores {
+                            *s = (*s - m).exp();
+                            denom += *s;
+                        }
+                        let out_row = &mut want5[(qi * qh5 + h) * hd5..(qi * qh5 + h + 1) * hd5];
+                        for d in 0..hd5 {
+                            let mut acc = 0.0f64;
+                            for (j, &p) in scores.iter().enumerate() {
+                                let vv = if j < ctx5 {
+                                    rv_bf16_f32[(j * kvh5 + kvh_i) * hd5 + d]
+                                } else {
+                                    bv5_bf16[((j - ctx5) * kvh5 + kvh_i) * hd5 + d]
+                                };
+                                acc += p * vv as f64;
+                            }
+                            out_row[d] = (acc / denom) as f32;
+                        }
+                    }
+                }
+                let (a5, r5_err) = check_parity(
+                    &format!("dflash(draft_attn_split_r{r5}_causal_{causal})"),
+                    &want5,
+                    &mut got5,
+                    5.0e-3,
+                    5.0e-3,
+                    false,
+                )?;
+                cases += 1;
+                max_abs = max_abs.max(a5);
+                max_rel = max_rel.max(r5_err);
+                worst_tol_abs = worst_tol_abs.max(5.0e-3);
+                worst_tol_rel = worst_tol_rel.max(5.0e-3);
+            }
+        }
+    }
+
     Ok(SuiteOutcome::Passed {
-        cases: 4,
-        max_abs: a1.max(a2).max(a3).max(a4),
-        max_rel: r1.max(r2).max(r3).max(r4),
-        tol_abs: 2.0e-3,
-        tol_rel: 2.0e-3,
+        cases,
+        max_abs,
+        max_rel,
+        tol_abs: worst_tol_abs,
+        tol_rel: worst_tol_rel,
     })
 }
 

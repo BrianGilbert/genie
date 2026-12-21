@@ -4,6 +4,7 @@
 //! paths disagree on bounds, on guards, on the area test and on what `beta` is
 //! computed from, and a flag would hide exactly what changes the grid.
 
+use crate::config::VisionProcessorConfig;
 use crate::geometry::{PatchGeometry, TemporalPadding};
 use crate::limits::LimitError;
 
@@ -97,17 +98,17 @@ fn check_extent(width: u32, height: u32) -> Result<(), LimitError> {
 
 /// The shared absolute-aspect guard, checked in integers so no ratio is formed
 /// before the zero extent has been refused.
-fn check_aspect(width: u32, height: u32) -> Result<(), LimitError> {
+fn check_aspect_with_limit(width: u32, height: u32, aspect_limit: u64) -> Result<(), LimitError> {
     let longest = u64::from(width.max(height));
     let shortest = u64::from(width.min(height));
     let limit = shortest
-        .checked_mul(ASPECT_LIMIT)
+        .checked_mul(aspect_limit)
         .ok_or(LimitError::ArithmeticOverflow {
             quantity: "aspect ratio guard",
         })?;
     if longest > limit {
         return Err(LimitError::AspectRatio {
-            limit: ASPECT_LIMIT,
+            limit: aspect_limit,
             longest,
             shortest,
         });
@@ -115,18 +116,35 @@ fn check_aspect(width: u32, height: u32) -> Result<(), LimitError> {
     Ok(())
 }
 
-/// The image resize.
-///
-/// Bounds 65536 and 16777216. The area test has no temporal factor, `beta`
-/// comes from the raw extent, and the downscale branch keeps a `factor` floor.
-pub fn image_size(
-    geometry: PatchGeometry,
+/// The image resize parameterized by [`VisionProcessorConfig`].
+pub fn image_size_with_config(
+    config: &VisionProcessorConfig,
     width: u32,
     height: u32,
 ) -> Result<ResizedSize, LimitError> {
+    config.validate()?;
+    let geometry = config.patch_geometry()?;
+    image_size_with_bounds(
+        geometry,
+        width,
+        height,
+        config.min_image_pixels,
+        config.max_image_pixels,
+        config.max_aspect_ratio,
+    )
+}
+
+fn image_size_with_bounds(
+    geometry: PatchGeometry,
+    width: u32,
+    height: u32,
+    min_image_pixels: u64,
+    max_image_pixels: u64,
+    aspect_limit: u64,
+) -> Result<ResizedSize, LimitError> {
     let factor = geometry.factor();
     check_extent(width, height)?;
-    check_aspect(width, height)?;
+    check_aspect_with_limit(width, height, aspect_limit)?;
 
     let mut h_bar = snap_to_factor(
         factor,
@@ -143,8 +161,8 @@ pub fn image_size(
     let pixels = f64::from(height) * f64::from(width);
     let area = area_of(h_bar, w_bar, "planned image area")?;
 
-    if area > MAX_IMAGE_PIXELS {
-        let beta = (pixels / MAX_IMAGE_PIXELS as f64).sqrt();
+    if area > max_image_pixels {
+        let beta = (pixels / max_image_pixels as f64).sqrt();
         h_bar = snap_to_factor(
             factor,
             f64::from(height) / beta,
@@ -159,8 +177,8 @@ pub fn image_size(
             "planned image width",
         )?
         .max(factor);
-    } else if area < MIN_IMAGE_PIXELS {
-        let beta = (MIN_IMAGE_PIXELS as f64 / pixels).sqrt();
+    } else if area < min_image_pixels {
+        let beta = (min_image_pixels as f64 / pixels).sqrt();
         h_bar = snap_to_factor(
             factor,
             f64::from(height) * beta,
@@ -180,6 +198,182 @@ pub fn image_size(
     })
 }
 
+/// The image resize.
+///
+/// Bounds 65536 and 16777216. The area test has no temporal factor, `beta`
+/// comes from the raw extent, and the downscale branch keeps a `factor` floor.
+pub fn image_size(
+    geometry: PatchGeometry,
+    width: u32,
+    height: u32,
+) -> Result<ResizedSize, LimitError> {
+    image_size_with_bounds(
+        geometry,
+        width,
+        height,
+        MIN_IMAGE_PIXELS,
+        MAX_IMAGE_PIXELS,
+        ASPECT_LIMIT,
+    )
+}
+
+/// The frame-sequence resize parameterized by [`VisionProcessorConfig`].
+///
+/// When `config.frame_tokens` is `None`, applies the Qwen aggregate-frame pixel
+/// resizer. When `config.frame_tokens` is `Some(frame_tokens)`, snaps to
+/// `config.video_factor()` (`patch_size * merge_size * isqrt(video_compression_ratio)`)
+/// and bounds each frame's spatial area to at most `frame_tokens` compressed
+/// visual tokens.
+pub fn frame_size_with_config(
+    config: &VisionProcessorConfig,
+    raw_frames: u32,
+    width: u32,
+    height: u32,
+) -> Result<ResizedSize, LimitError> {
+    config.validate()?;
+    let geometry = config.patch_geometry()?;
+    let Some(frame_tokens) = config.frame_tokens else {
+        return frame_size_with_bounds(
+            geometry,
+            raw_frames,
+            width,
+            height,
+            config.min_frame_pixels,
+            config.max_frame_pixels,
+            config.max_aspect_ratio,
+        );
+    };
+
+    let factor = config.video_factor()?;
+    check_extent(width, height)?;
+    for extent in [height, width] {
+        if extent < factor {
+            return Err(LimitError::BelowFactor {
+                limit: u64::from(factor),
+                demand: u64::from(extent),
+            });
+        }
+    }
+    check_aspect_with_limit(width, height, config.max_aspect_ratio)?;
+
+    let factor_area =
+        u64::from(factor)
+            .checked_mul(u64::from(factor))
+            .ok_or(LimitError::ArithmeticOverflow {
+                quantity: "video factor area",
+            })?;
+    let token_pixel_cap =
+        frame_tokens
+            .checked_mul(factor_area)
+            .ok_or(LimitError::ArithmeticOverflow {
+                quantity: "frame token pixel cap",
+            })?;
+    let max_per_frame_pixels = token_pixel_cap.min(config.max_frame_pixels);
+
+    let mut h_bar = snap_to_factor(
+        factor,
+        f64::from(height),
+        Snap::TiesEven,
+        "planned frame height",
+    )?;
+    let mut w_bar = snap_to_factor(
+        factor,
+        f64::from(width),
+        Snap::TiesEven,
+        "planned frame width",
+    )?;
+    let pixels = f64::from(height) * f64::from(width);
+    let area = area_of(h_bar, w_bar, "planned frame area")?;
+
+    if area > max_per_frame_pixels {
+        let beta = (pixels / max_per_frame_pixels as f64).sqrt();
+        h_bar = snap_to_factor(
+            factor,
+            f64::from(height) / beta,
+            Snap::Floor,
+            "planned frame height",
+        )?
+        .max(factor);
+        w_bar = snap_to_factor(
+            factor,
+            f64::from(width) / beta,
+            Snap::Floor,
+            "planned frame width",
+        )?
+        .max(factor);
+
+        // If one axis hit the `factor` floor on an extreme aspect ratio, clamp
+        // the longer axis (and the shorter axis if needed) so the per-frame
+        // compressed token cap always holds.
+        (h_bar, w_bar) = clamp_frame_tokens(h_bar, w_bar, frame_tokens, factor)?;
+    } else if area < config.min_frame_pixels {
+        let beta = (config.min_frame_pixels as f64 / pixels).sqrt();
+        h_bar = snap_to_factor(
+            factor,
+            f64::from(height) * beta,
+            Snap::Ceil,
+            "planned frame height",
+        )?;
+        w_bar = snap_to_factor(
+            factor,
+            f64::from(width) * beta,
+            Snap::Ceil,
+            "planned frame width",
+        )?;
+        // `Snap::Ceil` can round both axes up past `max_per_frame_pixels` when
+        // `min_frame_pixels` is close to `max_per_frame_pixels`; re-clamp so the
+        // per-frame compressed token ceiling holds across both branches.
+        let upscaled_area = area_of(h_bar, w_bar, "planned frame area")?;
+        if upscaled_area > max_per_frame_pixels {
+            (h_bar, w_bar) = clamp_frame_tokens(h_bar, w_bar, frame_tokens, factor)?;
+        }
+    }
+
+    Ok(ResizedSize {
+        height: h_bar,
+        width: w_bar,
+    })
+}
+
+/// Clamps `(h_bar, w_bar)` down to multiples of `factor` whose compressed
+/// factor-grid token product stays within `frame_tokens`.
+fn clamp_frame_tokens(
+    h_bar: u32,
+    w_bar: u32,
+    frame_tokens: u64,
+    factor: u32,
+) -> Result<(u32, u32), LimitError> {
+    let mut h_tokens = u64::from(h_bar / factor).max(1);
+    let mut w_tokens = u64::from(w_bar / factor).max(1);
+    if h_tokens.saturating_mul(w_tokens) <= frame_tokens {
+        return Ok((h_bar, w_bar));
+    }
+    if w_tokens >= h_tokens {
+        h_tokens = h_tokens.min(frame_tokens);
+        w_tokens = (frame_tokens / h_tokens).max(1);
+    } else {
+        w_tokens = w_tokens.min(frame_tokens);
+        h_tokens = (frame_tokens / w_tokens).max(1);
+    }
+    let h_clamped = u32::try_from(h_tokens.checked_mul(u64::from(factor)).ok_or(
+        LimitError::ArithmeticOverflow {
+            quantity: "planned frame height",
+        },
+    )?)
+    .map_err(|_| LimitError::ArithmeticOverflow {
+        quantity: "planned frame height",
+    })?;
+    let w_clamped = u32::try_from(w_tokens.checked_mul(u64::from(factor)).ok_or(
+        LimitError::ArithmeticOverflow {
+            quantity: "planned frame width",
+        },
+    )?)
+    .map_err(|_| LimitError::ArithmeticOverflow {
+        quantity: "planned frame width",
+    })?;
+    Ok((h_clamped, w_clamped))
+}
+
 /// The frame-sequence resize.
 ///
 /// Bounds 4096 and 25165824. It refuses a dimension below `factor`, its area
@@ -192,6 +386,26 @@ pub fn frame_size(
     width: u32,
     height: u32,
 ) -> Result<ResizedSize, LimitError> {
+    frame_size_with_bounds(
+        geometry,
+        raw_frames,
+        width,
+        height,
+        MIN_FRAME_PIXELS,
+        MAX_FRAME_PIXELS,
+        ASPECT_LIMIT,
+    )
+}
+
+fn frame_size_with_bounds(
+    geometry: PatchGeometry,
+    raw_frames: u32,
+    width: u32,
+    height: u32,
+    min_frame_pixels: u64,
+    max_frame_pixels: u64,
+    aspect_limit: u64,
+) -> Result<ResizedSize, LimitError> {
     let factor = geometry.factor();
     check_extent(width, height)?;
     for extent in [height, width] {
@@ -202,7 +416,7 @@ pub fn frame_size(
             });
         }
     }
-    check_aspect(width, height)?;
+    check_aspect_with_limit(width, height, aspect_limit)?;
 
     // The area test uses the PADDED frame count, not the group count
     // ceil(raw / temporal_patch_size). `beta` below uses the raw count instead.
@@ -232,8 +446,8 @@ pub fn frame_size(
             quantity: "planned frame area",
         })?;
 
-    if area > MAX_FRAME_PIXELS {
-        let beta = (pixels / MAX_FRAME_PIXELS as f64).sqrt();
+    if area > max_frame_pixels {
+        let beta = (pixels / max_frame_pixels as f64).sqrt();
         h_bar = snap_to_factor(
             factor,
             f64::from(height) / beta,
@@ -248,8 +462,8 @@ pub fn frame_size(
             "planned frame width",
         )?
         .max(factor);
-    } else if area < MIN_FRAME_PIXELS {
-        let beta = (MIN_FRAME_PIXELS as f64 / pixels).sqrt();
+    } else if area < min_frame_pixels {
+        let beta = (min_frame_pixels as f64 / pixels).sqrt();
         h_bar = snap_to_factor(
             factor,
             f64::from(height) * beta,
@@ -704,6 +918,40 @@ mod tests {
                 height: 4096,
                 width: 4096
             }
+        );
+    }
+
+    #[test]
+    fn frame_size_with_config_enforces_token_cap_on_extreme_aspect_and_upscale() {
+        let mut cfg = crate::config::VisionProcessorConfig::with_per_frame_budget(
+            14, 2, 2, 4, 4_096, 4, 2.0, 600,
+        );
+        cfg.max_aspect_ratio = 200;
+        // Extreme aspect ratio downscale must stay within `frame_tokens = 4`
+        // for both portrait and landscape orientations.
+        let factor = cfg.video_factor().expect("video_factor");
+        let down_portrait = frame_size_with_config(&cfg, 1, 200, 20_000).expect("downscale");
+        assert!(
+            u64::from(down_portrait.height / factor) * u64::from(down_portrait.width / factor) <= 4,
+            "portrait downscale exceeded frame_tokens: {down_portrait:?}"
+        );
+        let down_landscape = frame_size_with_config(&cfg, 1, 20_000, 200).expect("downscale");
+        assert!(
+            u64::from(down_landscape.height / factor) * u64::from(down_landscape.width / factor)
+                <= 4,
+            "landscape downscale exceeded frame_tokens: {down_landscape:?}"
+        );
+
+        // Upscale where `min_frame_pixels == max_per_frame_pixels` must not overshoot after Ceil.
+        let mut tight = crate::config::VisionProcessorConfig::with_per_frame_budget(
+            14, 2, 2, 4, 4_096, 4, 2.0, 600,
+        );
+        let max_per_frame = 4 * u64::from(factor) * u64::from(factor);
+        tight.min_frame_pixels = max_per_frame;
+        let up = frame_size_with_config(&tight, 1, 70, 90).expect("upscale");
+        assert!(
+            u64::from(up.height / factor) * u64::from(up.width / factor) <= 4,
+            "upscale exceeded frame_tokens after Ceil snap: {up:?}"
         );
     }
 }

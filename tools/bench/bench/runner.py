@@ -49,6 +49,7 @@ from .config import (
 )
 from .engines import BuiltEngine
 from .eval_suite import run_eval_suite
+from .perplexity import run_genie_eval_ppl
 from .systemone_eval import (
     run_safeagents_judge_suite,
     run_systemone_perf_suite,
@@ -1260,12 +1261,16 @@ def describe_arm_alignment(
         kv = "bf16" if config.splash_aligned else "int8"
         act = "bf16" if config.splash_aligned else "auto (W4A8 on M5+)"
         verify = "all" if config.splash_aligned else "auto"
-        if is_sparse_moe or not has_gdn_state:
-            state_desc = "n/a"
-            ane = "off (sparse-MoE)"
-        else:
-            state_desc = "fp32 live / exact cached" if config.splash_aligned else "fp32 live / int8 cached"
-            ane = "off (--disable-ane)" if config.splash_disable_ane else "auto"
+        state_desc = (
+            "n/a"
+            if (is_sparse_moe or not has_gdn_state)
+            else ("fp32 live / exact cached" if config.splash_aligned else "fp32 live / int8 cached")
+        )
+        ane = (
+            "off (sparse-MoE)"
+            if is_sparse_moe
+            else ("off (--disable-ane)" if config.splash_disable_ane else "auto")
+        )
         conc = str(max(1, min(max_conc, 8))) if config.align_concurrency else "default (4)"
         if config.splash_aligned and (config.splash_disable_ane or is_sparse_moe):
             basis = (
@@ -2445,6 +2450,18 @@ def benchmark_engine(
                 metrics.update(eval_metrics)
                 eval_items[eval_suite] = suite_records
                 peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+
+            if engine.name == "genie" and config.eval_ppl_corpus is not None and model_path is not None:
+                ppl_res = run_genie_eval_ppl(
+                    genie_bin=engine.executable,
+                    model_path=model_path,
+                    corpus_path=config.eval_ppl_corpus,
+                    expected_corpus_sha256=config.eval_ppl_corpus_sha256,
+                )
+                metrics["eval_ppl"] = round(ppl_res.perplexity, 6)
+                metrics["eval_ppl_tokens"] = ppl_res.token_count
+                if ppl_res.mean_nll is not None:
+                    metrics["eval_ppl_mean_nll"] = round(ppl_res.mean_nll, 6)
 
             if active_model.is_decision_model:
                 def _sample_decision_rss() -> int:

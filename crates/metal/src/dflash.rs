@@ -68,7 +68,7 @@ pub const DRAFT_NORM_KERNEL: &str = "dflash_draft_norm";
 pub const DRAFT_ATTENTION_KERNEL: &str = "dflash_draft_attention";
 
 /// Metal 4 TensorOps Split-KV non-causal block attention over BF16 context rings
-/// (`rows <= 8, repeat == 4, head_dim == 128`).
+/// (`rows <= 32, repeat == 4, head_dim == 128`).
 pub const DRAFT_ATTENTION_BF16_TENSOR_GQA4_SPLIT_HD128_KERNEL: &str =
     "dflash_draft_attention_bf16_tensor_gqa4_split_hd128";
 
@@ -1659,7 +1659,7 @@ pub fn encode_draft_attention_bf16(
         out,
     )?;
 
-    let use_tensor_split = shape.rows <= 8
+    let use_tensor_split = shape.rows <= 32
         && shape.head_dim == 128
         && shape.kv_heads > 0
         && shape.query_heads <= 64
@@ -1675,9 +1675,10 @@ pub fn encode_draft_attention_bf16(
             .is_some_and(|m| m >= 128);
     if use_tensor_split {
         let head_groups = shape.query_heads / 4;
+        let row_blocks = ceil_div(shape.rows, 8);
         let visible = shape.context_rows.saturating_add(shape.rows);
         let tiles_total = ceil_div(visible, 32).max(1);
-        let splits = ceil_div(128, head_groups.max(1))
+        let splits = ceil_div(128, (head_groups * row_blocks).max(1))
             .clamp(1, 16)
             .min(tiles_total);
         let (partial_v, partial_ml) = encoder.device().draft_attn_split_scratch()?;
@@ -1707,10 +1708,11 @@ pub fn encode_draft_attention_bf16(
             ],
         );
         encoder.set_f32(9, shape.scale());
-        encoder.dispatch_threadgroups(
+        encoder.dispatch_threadgroups_3d(
             DRAFT_ATTENTION_BF16_TENSOR_GQA4_SPLIT_HD128_KERNEL,
             splits,
             head_groups,
+            row_blocks,
             64,
         )?;
         encoder.bind(0, partial_v);

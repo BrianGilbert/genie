@@ -71,6 +71,102 @@ struct RawConfig {
     /// DFlash2 checkpoints, which Genie quantizes selectively on load.
     #[serde(default)]
     quantization_config: Option<RawQuantizationConfig>,
+    /// Scoring/scaling keys that the drafter front end does not apply.
+    #[serde(flatten)]
+    unsupported: RawUnsupportedScoringKeys,
+    /// Top-level `final_logit_softcapping` is unsupported (only `dflash_config.final_logit_softcapping` is applied).
+    #[serde(default)]
+    final_logit_softcapping: Option<f32>,
+    /// Top-level `selector_softcap_mode` is unsupported (only `dflash_config.selector_softcap_mode` is applied).
+    #[serde(default)]
+    selector_softcap_mode: Option<String>,
+}
+
+/// Shared fail-closed scoring/scaling keys unsupported at both top level and
+/// inside `dflash_config`. Keeping a single struct prevents key drift between
+/// `RawConfig` and `RawDflashConfig`.
+#[derive(Debug, Default, serde::Deserialize)]
+struct RawUnsupportedScoringKeys {
+    #[serde(default)]
+    output_multiplier: Option<f32>,
+    #[serde(default)]
+    logit_scale: Option<f32>,
+    #[serde(default)]
+    attn_logit_softcapping: Option<f32>,
+    #[serde(default)]
+    attention_logit_softcapping: Option<f32>,
+    #[serde(default)]
+    qk_scale_factor: Option<f32>,
+    #[serde(default)]
+    embedding_scale: Option<f32>,
+    #[serde(default)]
+    embed_scale: Option<f32>,
+    #[serde(default)]
+    output_scale: Option<f32>,
+    #[serde(default)]
+    scale_embeddings: Option<bool>,
+    #[serde(default)]
+    embedding_norm: Option<bool>,
+    #[serde(default)]
+    draft_embedding_norm: Option<bool>,
+}
+
+impl RawUnsupportedScoringKeys {
+    fn validate(&self, nested: bool) -> Result<(), ConfigError> {
+        let (
+            f_out_mul,
+            f_logit_scale,
+            f_qk_scale,
+            f_emb_scale,
+            f_embed_scale,
+            f_out_scale,
+            f_attn_cap,
+            f_attention_cap,
+            f_scale_emb,
+            f_emb_norm,
+            f_draft_emb_norm,
+        ) = if nested {
+            (
+                "dflash_config.output_multiplier",
+                "dflash_config.logit_scale",
+                "dflash_config.qk_scale_factor",
+                "dflash_config.embedding_scale",
+                "dflash_config.embed_scale",
+                "dflash_config.output_scale",
+                "dflash_config.attn_logit_softcapping",
+                "dflash_config.attention_logit_softcapping",
+                "dflash_config.scale_embeddings",
+                "dflash_config.embedding_norm",
+                "dflash_config.draft_embedding_norm",
+            )
+        } else {
+            (
+                "output_multiplier",
+                "logit_scale",
+                "qk_scale_factor",
+                "embedding_scale",
+                "embed_scale",
+                "output_scale",
+                "attn_logit_softcapping",
+                "attention_logit_softcapping",
+                "scale_embeddings",
+                "embedding_norm",
+                "draft_embedding_norm",
+            )
+        };
+        reject_non_unit_scale(f_out_mul, self.output_multiplier)?;
+        reject_non_unit_scale(f_logit_scale, self.logit_scale)?;
+        reject_non_unit_scale(f_qk_scale, self.qk_scale_factor)?;
+        reject_non_unit_scale(f_emb_scale, self.embedding_scale)?;
+        reject_non_unit_scale(f_embed_scale, self.embed_scale)?;
+        reject_non_unit_scale(f_out_scale, self.output_scale)?;
+        reject_unsupported_option(f_attn_cap, self.attn_logit_softcapping)?;
+        reject_unsupported_option(f_attention_cap, self.attention_logit_softcapping)?;
+        reject_unsupported_flag(f_scale_emb, self.scale_embeddings)?;
+        reject_unsupported_flag(f_emb_norm, self.embedding_norm)?;
+        reject_unsupported_flag(f_draft_emb_norm, self.draft_embedding_norm)?;
+        Ok(())
+    }
 }
 
 /// The rotary embedding the drafter's own layers use.
@@ -125,6 +221,10 @@ struct RawDflashConfig {
     /// Optional ordering of `final_logit_softcapping` (`before_correction` vs `after_correction`).
     #[serde(default)]
     selector_softcap_mode: Option<String>,
+    /// Unsupported scoring/scaling keys inside `dflash_config`, parsed so
+    /// non-trivial values fail closed instead of being silently ignored.
+    #[serde(flatten)]
+    unsupported: RawUnsupportedScoringKeys,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -581,6 +681,12 @@ impl DflashConfig {
             }
         };
 
+        // Fail closed on scoring/scaling keys this drafter does not apply.
+        raw.unsupported.validate(false)?;
+        reject_unsupported_option("final_logit_softcapping", raw.final_logit_softcapping)?;
+        reject_unsupported_option("selector_softcap_mode", raw.selector_softcap_mode)?;
+        dflash.unsupported.validate(true)?;
+
         let mut seen = BTreeSet::new();
         for id in &dflash.target_layer_ids {
             // `0..num_target_layers` index transformer layer visits; `id == num_target_layers`
@@ -635,6 +741,41 @@ fn require_positive(field: &'static str, value: usize) -> Result<(), ConfigError
             field,
             value: value.to_string(),
             reason: "zero, so a count derived from it would be meaningless",
+        });
+    }
+    Ok(())
+}
+
+fn reject_non_unit_scale(field: &'static str, value: Option<f32>) -> Result<(), ConfigError> {
+    if let Some(scale) = value {
+        if scale != 1.0 {
+            return Err(ConfigError::Unsupported {
+                field,
+                found: scale.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn reject_unsupported_option<T: fmt::Display>(
+    field: &'static str,
+    value: Option<T>,
+) -> Result<(), ConfigError> {
+    if let Some(found) = value {
+        return Err(ConfigError::Unsupported {
+            field,
+            found: found.to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn reject_unsupported_flag(field: &'static str, value: Option<bool>) -> Result<(), ConfigError> {
+    if value == Some(true) {
+        return Err(ConfigError::Unsupported {
+            field,
+            found: "true".to_string(),
         });
     }
     Ok(())
