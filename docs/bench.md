@@ -271,7 +271,7 @@ Raw single-request decode `tok/s` can look impressive while hiding concurrency s
 
 #### Muse-Glimmer-1.5-30B (4-bit Dense) — Speculative AgentX (`300s / c = 2 / 128K / T = 0.6`)
 
-Head-to-head comparison of `genie` vs `splash` (`1.9.0`, `f3e5792c`) on the exact same `gpustack/Muse-Glimmer-1.5-30B-MLX-4bit-dynamic` checkpoint and bundled `BF16` DFlash-2 drafter (`meta-models/Muse-Glimmer-1.5-30B-assistant`), RAM + `8 GiB` SSD prefix cache:
+Head-to-head comparison of `genie` vs `splash` (`1.9.0`, `f3e5792c`) on the exact same `gpustack/Muse-Glimmer-1.5-30B-MLX-4bit-dynamic` checkpoint and bundled `BF16` DFlash2 drafter (`meta-models/Muse-Glimmer-1.5-30B-assistant`), RAM + `8 GiB` SSD prefix cache:
 
 | Engine | Config Basis | Per-User (tok/s) | Output (tok/s) | TTFT p50 / p90 (ms) | ITL p50 / p90 (ms) | Cache Hit | Requests (Err) | Peak RSS (GiB) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -351,7 +351,7 @@ python3 tools/bench/run.py --model <model> --engines genie   --speculative-mode 
 
 ![Muse-Glimmer-1.5-30B (4-bit Dense) Benchmark — Apple M5 Max](./assets/diagrams/bench-muse-glimmer-1.5-30b.svg)
 
-`Muse-Glimmer-1.5-30B` (`52` layers = `39` local SWA-2048 + `13` global NoPE split KV, `50`-layer ViT-G/14 perception encoder, `1M+` native context) is evaluated on Apple M5 Max (`64 GiB` UMA, `40` GPU cores, macOS 26.6.2) comparing `genie` against `splash` (`1.9.0`, `f3e5792c`) on the exact same `gpustack/Muse-Glimmer-1.5-30B-MLX-4bit-dynamic` checkpoint and bundled `BF16` DFlash-2 drafter (`meta-models/Muse-Glimmer-1.5-30B-assistant`).
+`Muse-Glimmer-1.5-30B` (`52` layers = `39` local SWA-2048 + `13` global NoPE split KV, `50`-layer ViT-G/14 perception encoder, `1M+` native context) is evaluated on Apple M5 Max (`64 GiB` UMA, `40` GPU cores, macOS 26.6.2) comparing `genie` against `splash` (`1.9.0`, `f3e5792c`) on the exact same `gpustack/Muse-Glimmer-1.5-30B-MLX-4bit-dynamic` checkpoint and bundled `BF16` DFlash2 drafter (`meta-models/Muse-Glimmer-1.5-30B-assistant`).
 
 #### 1. Muse-Glimmer-1.5-30B (4-bit Dense) — Standard Text, Concurrent (`8K`, `prefix-cache off`, `T = 0`), Multi-Turn (`8K`, `prefix-cache on`), & Vision (`1024×1024`)
 

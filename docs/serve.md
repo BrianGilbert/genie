@@ -342,7 +342,7 @@ Accepted top-level fields:
 #### `Muse-Glimmer-1.5-30B` (`muse_glimmer`) Notes
 
 ```sh
-# Serve MLX dynamic checkpoint (auto-loads bundled BF16 DFlash-2 speculator)
+# Serve MLX dynamic checkpoint (auto-loads bundled BF16 DFlash2 speculator)
 genie serve --model-hf gpustack/Muse-Glimmer-1.5-30B-MLX-4bit-dynamic
 
 # Optimal coding-agent flags (split KV int8 + W4A8 prefill, 128K context, c = 2)
@@ -353,7 +353,7 @@ genie serve --model-hf gpustack/Muse-Glimmer-1.5-30B-MLX-4bit-dynamic \
 - **Split KV architecture**: `52`-layer dense backbone (`39` local SWA-2048 ring layers + `13` global NoPE paged layers in `KvPagePool`, `1M+` native context) with UMA + SSD Cold Tier prefix caching persisting paged global KV layers plus periodic/turn-boundary SWA-2048 ring snapshots.
 - **Multimodal vision & video**: `50`-layer ViT-G/14 perception encoder supporting `image_url`, `frame_sequence`, and MP4/MOV `video_url` inputs (`2.0 fps`, up to `600` frames) decoded out-of-process via macOS `AVFoundation` (`genie __decode-video`, zero `ffmpeg`).
 - **Recipient-channel reasoning & `<atem:...>` tools**: Streaming state machine separates multi-segment `to=self` (reasoning), `to=commentary`, `to=<tool_name>` (`<atem:function_calls>` / `<atem:invoke>` / `<atem:parameter>`), and `to=user` blocks across OpenAI Chat/Responses and Anthropic Messages (`output_config.effort` mapped to `reasoning_effort`).
-- **DFlash-2 speculation**: Auto-discovers bundled `<model>/speculator/` (`meta-models/Muse-Glimmer-1.5-30B-assistant`, `5`-layer `BF16`, `block_size = 16`). Checkpoints are published as `gpustack/Muse-Glimmer-1.5-30B-MLX-{4,5,8}bit-dynamic`.
+- **DFlash2 speculation**: Auto-discovers bundled `<model>/speculator/` (`meta-models/Muse-Glimmer-1.5-30B-assistant`, `5`-layer `BF16`, `block_size = 16`). Checkpoints are published as `gpustack/Muse-Glimmer-1.5-30B-MLX-{4,5,8}bit-dynamic`.
 - **Teacher-forced perplexity (`genie eval-ppl`)**: Run `genie eval-ppl --model-hf gpustack/Muse-Glimmer-1.5-30B-MLX-4bit-dynamic --corpus <path> [--max-tokens <n>] [--kv-format <bf16|int8|fp32>] [--activation-format <auto|bf16|int8|fp32>]` to emit one JSON line (`{"perplexity": ..., "token_count": ..., "mean_nll": ...}`).
 
 Non-streaming responses return a `chat.completion` object with `choices[0].message` (`role`, `content`, `tool_calls`, optional `reasoning_content`), `finish_reason` (`"stop"`, `"length"`, or `"tool_calls"`), `usage` (`prompt_tokens`, `completion_tokens`, `total_tokens`, and `prompt_tokens_details.cached_tokens`), and `genie.timings` (`ttft_ms` or `null` if no token was produced, and `total_ms`).
