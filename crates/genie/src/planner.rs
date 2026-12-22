@@ -10,6 +10,10 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use blocks::{
+    self, ExpertHotsetProfile, ExpertResidencyPolicy, HotsetKneeInputs, LayerExpertSpec,
+    MoeStepWorkload,
+};
 use engine::{ActivationFormat, CachedStateFormat};
 use joint_schema::{
     detect_joint_head, joint_head_weights_size_bytes, JointHeadDetection, JOINT_HEAD_CONFIG_FILE,
@@ -17,6 +21,7 @@ use joint_schema::{
 };
 use metal::identity::GpuFamily;
 use metal::kv_pool::KvFormat;
+use metal::nn::moe_pool::MoeSlotPrecision;
 use serde_json::{json, Value};
 use server::engine::ModelKind;
 
@@ -37,7 +42,8 @@ pub(crate) struct BundledSpeculator {
     pub bytes: u64,
 }
 
-/// 1 MiB in bytes.
+/// 1 MiB in bytes (used in planner test fixtures).
+#[cfg(test)]
 const MIB: u64 = 1024 * 1024;
 /// 1 GiB in bytes.
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -59,8 +65,29 @@ pub const DEFAULT_DECISION_TARGET_CONTEXT: usize = 65_536;
 /// Upper bound on displayed configurable context in the capacity matrix (`1M`).
 const MAX_MATRIX_CONTEXT_CAP: usize = 1_048_576;
 
-/// Runtime scratch reserve in bytes (`512 MiB`).
-const SCRATCH_RESERVE_BYTES: u64 = 512 * MIB;
+/// Runtime scratch reserve in bytes (`512 MiB`), mirrored from `blocks::moe_cache`.
+const SCRATCH_RESERVE_BYTES: u64 = blocks::DEFAULT_PLANNER_SCRATCH_RESERVE_BYTES;
+
+/// Speculative burst verify width (`MAX_SPEC_WIDTH = 16`) for coupon-collector
+/// `B_moe_sustain` working-set sizing.
+const MAX_SPEC_BURST_WIDTH: usize = 16;
+
+/// Viable multi-turn context window (`32K`) below which the planner steps
+/// `B_moe_sustain` down only if it cannot fit even [`MINIMAL_SESSION_CONTEXT`].
+const VIABLE_MULTITURN_CONTEXT: usize = 32_768;
+
+/// Minimal session context window (`16 * PLANNER_CONTEXT_ALIGN = 16K`) triggering
+/// linear MoE reservation step-down from `B_moe_sustain` toward `B_moe_min`.
+const MINIMAL_SESSION_CONTEXT: usize = 16 * PLANNER_CONTEXT_ALIGN;
+
+/// Number of linear step-down intervals between `B_moe_sustain` and `B_moe_min`
+/// when `B_moe_sustain` cannot fit [`MINIMAL_SESSION_CONTEXT`] or exceeds budget.
+const MOE_STEPDOWN_STEPS: usize = 16;
+
+/// Single-model co-residency divisor (`1`) passed to `blocks::post_context_auto_pool_budget_bytes`.
+/// Each model plans against the full host UMA budget; `ModelManager` eviction
+/// arbitrates multi-model co-residency dynamically when combined footprints exceed safe UMA.
+const PLANNER_SINGLE_MODEL_CO_RESIDENCY: usize = 1;
 
 /// Default prefix-cache page size (tokens) used for minimum-prefix budgeting.
 const DEFAULT_PAGE_SIZE: usize = 32;
@@ -127,21 +154,19 @@ impl HostProfile {
 
     /// Metal working set bounded to at most 75% of total UMA.
     pub fn usable_uma_bytes(&self) -> u64 {
-        let three_quarters = ((u128::from(self.total_uma_bytes) * 3) / 4) as u64;
-        if self.total_uma_bytes == 0 {
-            self.working_set_bytes
-        } else if self.working_set_bytes == 0 {
-            three_quarters
-        } else {
-            self.working_set_bytes.min(three_quarters)
-        }
+        blocks::usable_uma_bytes(self.working_set_bytes, self.total_uma_bytes) as u64
+    }
+
+    /// macOS XNU anonymous VM compressor ceiling `B_anon_ceil = min(B_usable, 3/5 * B_UMA)`.
+    pub fn anon_vm_ceiling_bytes(&self) -> u64 {
+        blocks::anon_vm_ceiling_bytes(self.working_set_bytes, self.total_uma_bytes) as u64
     }
 
     /// Explicit OS and concurrent desktop-application memory reserve (`max(10% UMA, 2 GiB)`),
     /// stacked on top of the 25% outside `usable_uma_bytes` so at least 35% of
     /// total UMA stays free for macOS, IDEs, browsers, and other workloads.
     pub fn os_reserve_bytes(&self) -> u64 {
-        (self.total_uma_bytes / 10).max(2 * GIB)
+        blocks::os_reserve_bytes(self.total_uma_bytes)
     }
 
     /// Maximum total GPU/UMA memory the planner will allocate to Genie
@@ -156,6 +181,68 @@ impl HostProfile {
     pub fn reserved_for_system_bytes(&self) -> u64 {
         self.total_uma_bytes
             .saturating_sub(self.safe_budget_bytes())
+    }
+
+    /// Hardware-derived `(uma_bandwidth_bytes_per_sec, nvme_bandwidth_bytes_per_sec)`
+    /// pair for empirical [`ExpertHotsetProfile`] v2 mass-knee sizing.
+    pub fn estimated_uma_and_nvme_bandwidth_bytes_per_sec(&self) -> (f64, f64) {
+        let chip = self.chip_name.to_ascii_lowercase();
+        let is_ultra = chip.contains("ultra");
+        let is_max = chip.contains("max");
+        let is_pro = chip.contains("pro");
+        let uma_bw = if is_ultra {
+            if chip.contains("m5") || chip.contains("m4") {
+                1092.0e9
+            } else if chip.contains("m3") {
+                819.0e9
+            } else {
+                800.0e9
+            }
+        } else if is_max {
+            if chip.contains("m5") || chip.contains("m4") {
+                if self.total_uma_bytes > 0 && self.total_uma_bytes <= 36 * GIB {
+                    410.0e9
+                } else {
+                    546.0e9
+                }
+            } else if chip.contains("m3") {
+                if self.total_uma_bytes > 0 && self.total_uma_bytes <= 36 * GIB {
+                    300.0e9
+                } else {
+                    400.0e9
+                }
+            } else {
+                400.0e9
+            }
+        } else if is_pro {
+            if chip.contains("m5") || chip.contains("m4") {
+                273.0e9
+            } else if chip.contains("m3") {
+                150.0e9
+            } else {
+                200.0e9
+            }
+        } else if chip.contains("m5") {
+            153.0e9
+        } else if chip.contains("m4") {
+            120.0e9
+        } else if chip.contains("m3") || chip.contains("m2") {
+            100.0e9
+        } else if chip.contains("m1") {
+            68.25e9
+        } else if self.supports_tensor_ops {
+            273.0e9
+        } else if self.gpu_family_label.contains("apple9") {
+            150.0e9
+        } else {
+            100.0e9
+        };
+        let nvme_bw = if is_ultra || is_max || is_pro {
+            6.0e9
+        } else {
+            3.0e9
+        };
+        (uma_bw, nvme_bw)
     }
 }
 
@@ -195,7 +282,14 @@ impl ModelArchitecture {
     }
 
     pub fn supports_expert_streaming(self) -> bool {
-        matches!(self, Self::Inkling2Loop | Self::Hy4Flash | Self::CloverMoe)
+        matches!(
+            self,
+            Self::Inkling2Loop
+                | Self::Hy4Flash
+                | Self::CloverMoe
+                | Self::Qwen4Moe
+                | Self::MiniCpm5Moe
+        )
     }
 }
 
@@ -222,16 +316,28 @@ pub struct ModelProfile {
     /// + GPU response penalty count table; `0` for non-Clover architectures).
     pub self_spec_staging_bytes_per_lane: u64,
     /// GPU-resident model weights (excluding disk-backed PLE / NVMe Engrams,
-    /// including `joint_head_weight_bytes` when `kind == ModelKind::Decision`).
+    /// including `joint_head_weight_bytes` when `kind == ModelKind::Decision`
+    /// and post-normalization routed expert GPU bytes for MoE architectures).
     pub resident_weight_bytes: u64,
     /// Verbatim BF16 `joint_head.safetensors` bytes for `ModelKind::Decision` checkpoints.
     pub joint_head_weight_bytes: u64,
     /// Disk-backed weights streamed on demand (Qwen4 PLE or Hy4 NVMe Engrams).
     pub disk_backed_weight_bytes: u64,
     pub disk_backed_label: Option<&'static str>,
-    /// Optional MoE split for streamable architectures (`inkling2_loop`, `hy_v4_flash`).
+    /// Optional MoE split for streamable architectures (`inkling2_loop`,
+    /// `hy_v4_flash`, `clover_moe`, `qwen4_moe`, `minicpm5_moe`).
+    /// `non_expert_weight_bytes` includes `joint_head_weight_bytes` for
+    /// `ModelKind::Decision` and excludes disk-backed PLE / Engram tables.
     pub non_expert_weight_bytes: Option<u64>,
+    /// Exact post-normalization GPU slot bytes across all routed experts
+    /// (`sum_l num_experts * MoeSlotPrecision::bytes_per_expert()`).
     pub routed_expert_weight_bytes: Option<u64>,
+    /// Per-MoE-layer geometry (`num_experts`, `top_k`, post-normalization GPU
+    /// `bytes_per_expert`, `visit_weight`) for streamable MoE architectures.
+    pub moe_layer_specs: Vec<LayerExpertSpec>,
+    /// Shared cross-layer split-interleave staging bytes required when streamed
+    /// (`0` for native `SplitAffine`/`SplitBf16`/`SplitF32` or fused-interleaved layouts).
+    pub moe_shared_staging_bytes: u64,
     pub bundled_speculator_bytes: u64,
     pub bundled_speculator_label: Option<String>,
     pub total_download_bytes: u64,
@@ -373,6 +479,8 @@ impl ModelProfile {
         let mut disk_backed_label = None;
         let mut non_expert_weight_bytes = None;
         let mut routed_expert_weight_bytes = None;
+        let mut moe_layer_specs = Vec::new();
+        let mut moe_shared_staging_bytes = 0u64;
         let mut asr_per_chunk_workspace_bytes = 0u64;
         let mut asr_per_stream_decoder_bytes = 0u64;
 
@@ -380,10 +488,35 @@ impl ModelProfile {
             ModelArchitecture::Qwen4Moe => {
                 disk_backed_label = Some("PLE (mmap)");
                 if let Ok(weights) = qwen4::Qwen4Weights::open(model_dir) {
-                    let gpu_bytes = weights.gpu_weight_bytes();
                     let ple_bytes = weights.ple_disk_bytes();
-                    resident_weight_bytes = gpu_bytes;
                     disk_backed_weight_bytes = ple_bytes;
+                    if let Ok(index) = weights.build_expert_disk_index() {
+                        if let (Ok(routed_gpu), Ok(non_expert)) = (
+                            weights.routed_expert_weight_bytes_from_index(&index),
+                            weights.non_expert_weight_bytes_from_index(&index),
+                        ) {
+                            let non_expert_u64 = non_expert as u64;
+                            let routed_u64 = routed_gpu as u64;
+                            let top_k = weights.config().text.num_experts_per_tok;
+                            moe_layer_specs = index
+                                .iter()
+                                .map(|layer| LayerExpertSpec {
+                                    num_experts: layer.num_experts,
+                                    top_k,
+                                    bytes_per_expert: layer.bytes_per_expert,
+                                    visit_weight: 1,
+                                })
+                                .collect();
+                            moe_shared_staging_bytes = 0;
+                            non_expert_weight_bytes = Some(non_expert_u64);
+                            routed_expert_weight_bytes = Some(routed_u64);
+                            resident_weight_bytes = non_expert_u64.saturating_add(routed_u64);
+                        } else {
+                            resident_weight_bytes = weights.gpu_weight_bytes();
+                        }
+                    } else {
+                        resident_weight_bytes = weights.gpu_weight_bytes();
+                    }
                 }
             }
             ModelArchitecture::Hy4Flash => {
@@ -394,15 +527,24 @@ impl ModelProfile {
                 }
                 if let Ok(cfg) = hy4_flash::Hy4Config::from_json(&config_json) {
                     if let Ok(weights) = hy4_flash::Hy4Weights::open(model_dir) {
-                        if let (Ok(index), Ok(total_expert)) = (
-                            weights.build_expert_disk_index(&cfg),
-                            weights.total_routed_expert_bytes(&cfg),
-                        ) {
+                        if let Ok(index) = weights.build_expert_disk_index(&cfg) {
+                            let total_expert = index.total_routed_expert_bytes();
                             let non_expert = weights
                                 .non_expert_weight_bytes_from_index(&index)
                                 .saturating_sub(weights.vision_weight_bytes())
                                 as u64;
                             let expert = total_expert as u64;
+                            let top_k = cfg.text.num_experts_per_tok;
+                            moe_layer_specs = index
+                                .moe_layers()
+                                .map(|layer| LayerExpertSpec {
+                                    num_experts: layer.num_experts,
+                                    top_k,
+                                    bytes_per_expert: layer.bytes_per_expert,
+                                    visit_weight: 1,
+                                })
+                                .collect();
+                            moe_shared_staging_bytes = index.max_split_staging_bytes() as u64;
                             resident_weight_bytes = non_expert.saturating_add(expert);
                             non_expert_weight_bytes = Some(non_expert);
                             routed_expert_weight_bytes = Some(expert);
@@ -411,14 +553,42 @@ impl ModelProfile {
                 }
             }
             ModelArchitecture::Inkling2Loop => {
-                if let Ok(weights) = inkling2::Inkling2Weights::open(model_dir) {
-                    if let Ok(index) = weights.build_expert_disk_index() {
-                        if let (Ok(total_expert), Ok(non_expert)) = (
-                            weights.total_routed_expert_bytes_from_index(&index),
-                            weights.non_expert_weight_bytes_from_index(&index),
-                        ) {
-                            non_expert_weight_bytes = Some(non_expert as u64);
-                            routed_expert_weight_bytes = Some(total_expert as u64);
+                if let Ok(cfg) = inkling2::Inkling2Config::from_json(&config_json) {
+                    if let Ok(weights) = inkling2::Inkling2Weights::open(model_dir) {
+                        if let Ok(index) = weights.build_expert_disk_index() {
+                            if let (Ok(total_expert), Ok(non_expert)) = (
+                                weights.total_routed_expert_bytes_from_index(&index),
+                                weights.non_expert_weight_bytes_from_index(&index),
+                            ) {
+                                let visit_weights = cfg
+                                    .loop_schedule()
+                                    .map(|s| blocks::visit_weights_from_schedule(&s))
+                                    .unwrap_or_else(|_| vec![1; index.len()]);
+                                let top_k = cfg.text.num_experts_per_tok;
+                                moe_layer_specs = index
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(idx, layer)| LayerExpertSpec {
+                                        num_experts: layer.num_experts,
+                                        top_k,
+                                        bytes_per_expert: layer.bytes_per_expert,
+                                        visit_weight: visit_weights
+                                            .get(idx)
+                                            .copied()
+                                            .unwrap_or(1)
+                                            .max(1),
+                                    })
+                                    .collect();
+                                moe_shared_staging_bytes =
+                                    inkling2::Inkling2Weights::max_split_expert_staging_bytes_from_index(
+                                        &index,
+                                    ) as u64;
+                                let non_expert_u64 = non_expert as u64;
+                                let routed_u64 = total_expert as u64;
+                                non_expert_weight_bytes = Some(non_expert_u64);
+                                routed_expert_weight_bytes = Some(routed_u64);
+                                resident_weight_bytes = non_expert_u64.saturating_add(routed_u64);
+                            }
                         }
                     }
                 }
@@ -426,7 +596,23 @@ impl ModelProfile {
             ModelArchitecture::MiniCpm5Moe => {
                 if let Ok(cfg) = minicpm5::MiniCpm5Config::load(model_dir) {
                     if let Ok(weights) = minicpm5::MiniCpm5Weights::open(model_dir, cfg) {
-                        resident_weight_bytes = weights.total_weight_bytes();
+                        let non_expert = weights.non_expert_weight_bytes;
+                        let routed = weights.routed_expert_weight_bytes;
+                        resident_weight_bytes = non_expert.saturating_add(routed);
+                        moe_shared_staging_bytes = 0;
+                        if let Ok(index) = weights.build_expert_disk_index() {
+                            moe_layer_specs = index
+                                .iter()
+                                .map(|layer| LayerExpertSpec {
+                                    num_experts: layer.num_experts,
+                                    top_k: layer.top_k,
+                                    bytes_per_expert: layer.bytes_per_expert,
+                                    visit_weight: 1,
+                                })
+                                .collect();
+                            non_expert_weight_bytes = Some(non_expert);
+                            routed_expert_weight_bytes = Some(routed);
+                        }
                     }
                 }
             }
@@ -436,6 +622,16 @@ impl ModelProfile {
                     if let Ok(specs) = weights.moe_stream_specs() {
                         let expert_bytes: u64 =
                             specs.iter().map(|s| s.total_expert_bytes as u64).sum();
+                        moe_layer_specs = specs
+                            .iter()
+                            .map(|s| LayerExpertSpec {
+                                num_experts: s.num_experts,
+                                top_k: s.top_k,
+                                bytes_per_expert: s.bytes_per_expert,
+                                visit_weight: 1,
+                            })
+                            .collect();
+                        moe_shared_staging_bytes = 0;
                         routed_expert_weight_bytes = Some(expert_bytes);
                         non_expert_weight_bytes =
                             Some(resident_weight_bytes.saturating_sub(expert_bytes));
@@ -453,6 +649,11 @@ impl ModelProfile {
         }
 
         resident_weight_bytes = resident_weight_bytes.saturating_add(joint_head_weight_bytes);
+        if joint_head_weight_bytes > 0 {
+            if let Some(ref mut non_expert) = non_expert_weight_bytes {
+                *non_expert = non_expert.saturating_add(joint_head_weight_bytes);
+            }
+        }
         let total_download_bytes = top_safetensors
             .saturating_add(joint_head_weight_bytes)
             .saturating_add(if matches!(arch, ModelArchitecture::Hy4Flash) {
@@ -476,6 +677,8 @@ impl ModelProfile {
             disk_backed_label,
             non_expert_weight_bytes,
             routed_expert_weight_bytes,
+            moe_layer_specs,
+            moe_shared_staging_bytes,
             bundled_spec_bytes,
             bundled_spec_label,
             total_download_bytes,
@@ -565,34 +768,69 @@ impl ModelProfile {
         let mut disk_backed_label = None;
         let mut non_expert_weight_bytes = None;
         let mut routed_expert_weight_bytes = None;
+        let mut moe_layer_specs = Vec::new();
+        let mut moe_shared_staging_bytes = 0u64;
         let mut asr_per_chunk_workspace_bytes = 0u64;
         let mut asr_per_stream_decoder_bytes = 0u64;
 
         match arch {
             ModelArchitecture::Qwen4Moe => {
                 disk_backed_label = Some("PLE (mmap)");
-                let ple_bytes = sum_matching_tensor_bytes(&meta.safetensors_headers, |name| {
-                    name.contains(".ple.ple_embedding.ngram_embedding.")
-                        || name.contains("ple_embedding")
-                        || name.contains("ngram_embedding")
-                });
-                if ple_bytes > 0 && ple_bytes < top_safetensors {
-                    disk_backed_weight_bytes = ple_bytes;
-                    resident_weight_bytes = top_safetensors.saturating_sub(ple_bytes);
-                }
+                let inspected = inspect_remote_qwen4_weights(
+                    &meta.config_json,
+                    &parsed,
+                    &meta.safetensors_headers,
+                    top_safetensors,
+                );
+                resident_weight_bytes = inspected.resident_weight_bytes;
+                disk_backed_weight_bytes = inspected.disk_backed_weight_bytes;
+                non_expert_weight_bytes = inspected.non_expert_weight_bytes;
+                routed_expert_weight_bytes = inspected.routed_expert_weight_bytes;
+                moe_layer_specs = inspected.moe_layer_specs;
+                moe_shared_staging_bytes = 0;
             }
             ModelArchitecture::Hy4Flash => {
                 disk_backed_label = Some("Engrams (NVMe)");
                 disk_backed_weight_bytes = engram_safetensors;
+                let inspected = inspect_remote_hy4_weights(
+                    &meta.config_json,
+                    &parsed,
+                    &meta.safetensors_headers,
+                    top_safetensors,
+                );
+                if let (Some(non_exp), Some(routed)) = (
+                    inspected.non_expert_weight_bytes,
+                    inspected.routed_expert_weight_bytes,
+                ) {
+                    non_expert_weight_bytes = Some(non_exp);
+                    routed_expert_weight_bytes = Some(routed);
+                    moe_layer_specs = inspected.moe_layer_specs;
+                    moe_shared_staging_bytes = inspected.moe_shared_staging_bytes;
+                }
             }
             ModelArchitecture::Inkling2Loop => {
-                let expert_bytes = sum_matching_tensor_bytes(&meta.safetensors_headers, |name| {
-                    name.contains(".experts.") || name.contains("switch_mlp")
-                });
-                if expert_bytes > 0 && expert_bytes < top_safetensors {
-                    routed_expert_weight_bytes = Some(expert_bytes);
-                    non_expert_weight_bytes = Some(top_safetensors.saturating_sub(expert_bytes));
-                }
+                let inspected = inspect_remote_inkling2_weights(
+                    &meta.config_json,
+                    &parsed,
+                    &meta.safetensors_headers,
+                    top_safetensors,
+                );
+                non_expert_weight_bytes = inspected.non_expert_weight_bytes;
+                routed_expert_weight_bytes = inspected.routed_expert_weight_bytes;
+                moe_layer_specs = inspected.moe_layer_specs;
+                moe_shared_staging_bytes = inspected.moe_shared_staging_bytes;
+            }
+            ModelArchitecture::MiniCpm5Moe => {
+                let inspected = inspect_remote_minicpm5_weights(
+                    &parsed,
+                    &meta.safetensors_headers,
+                    top_safetensors,
+                );
+                resident_weight_bytes = inspected.resident_weight_bytes;
+                non_expert_weight_bytes = inspected.non_expert_weight_bytes;
+                routed_expert_weight_bytes = inspected.routed_expert_weight_bytes;
+                moe_layer_specs = inspected.moe_layer_specs;
+                moe_shared_staging_bytes = 0;
             }
             ModelArchitecture::CloverMoe => {
                 let header_expert_bytes =
@@ -608,6 +846,9 @@ impl ModelProfile {
                 if expert_bytes > 0 && expert_bytes < top_safetensors {
                     routed_expert_weight_bytes = Some(expert_bytes);
                     non_expert_weight_bytes = Some(top_safetensors.saturating_sub(expert_bytes));
+                    moe_layer_specs =
+                        build_remote_clover_layer_specs(&meta.config_json, expert_bytes);
+                    moe_shared_staging_bytes = 0;
                 }
             }
             ModelArchitecture::CohereAsrV2 => {
@@ -650,12 +891,15 @@ impl ModelProfile {
                         ));
                 asr_per_stream_decoder_bytes = cohere_asr_v2::decoder_fixed_overhead_bytes(&cfg);
             }
-            ModelArchitecture::MiniCpm5Moe
-            | ModelArchitecture::Qwen35
-            | ModelArchitecture::MuseGlimmer => {}
+            ModelArchitecture::Qwen35 | ModelArchitecture::MuseGlimmer => {}
         }
 
         resident_weight_bytes = resident_weight_bytes.saturating_add(joint_head_weight_bytes);
+        if joint_head_weight_bytes > 0 {
+            if let Some(ref mut non_expert) = non_expert_weight_bytes {
+                *non_expert = non_expert.saturating_add(joint_head_weight_bytes);
+            }
+        }
         let total_download_bytes = top_safetensors
             .saturating_add(joint_head_weight_bytes)
             .saturating_add(engram_safetensors)
@@ -675,6 +919,8 @@ impl ModelProfile {
             disk_backed_label,
             non_expert_weight_bytes,
             routed_expert_weight_bytes,
+            moe_layer_specs,
+            moe_shared_staging_bytes,
             bundled_spec_bytes,
             bundled_spec_label,
             total_download_bytes,
@@ -710,8 +956,174 @@ pub struct PlannerConstraints {
     pub speculative_disabled: bool,
     pub external_drafter_bytes: u64,
     pub lookup_window_tokens: usize,
-    pub expert_residency: inkling2::ExpertResidencyPolicy,
+    pub expert_residency: ExpertResidencyPolicy,
     pub mode: PlannerMode,
+    /// Optional validated local `ExpertHotsetProfile` v2 used to compute the
+    /// empirical mass-knee `B_moe_sustain` working set when paired with
+    /// `hotset_knee_bandwidths`.
+    pub hotset_profile: Option<ExpertHotsetProfile>,
+    /// Optional `(uma_bandwidth_bytes_per_sec, nvme_bandwidth_bytes_per_sec)` pair
+    /// for empirical hotset mass-knee `B_moe_sustain` sizing.
+    pub hotset_knee_bandwidths: Option<(f64, f64)>,
+}
+
+impl PlannerConstraints {
+    /// Fail-open probe for a validated cold-tier v2 `expert-hotset.json` for `model_dir`,
+    /// populating `hotset_profile` and hardware-derived `hotset_knee_bandwidths` when found.
+    pub fn apply_local_expert_hotset(
+        &mut self,
+        host: &HostProfile,
+        model_dir: &Path,
+        profile: &ModelProfile,
+        cold_dir: Option<&Path>,
+    ) {
+        if let Some(hotset) =
+            probe_local_expert_hotset(model_dir, profile, self.expert_residency, cold_dir)
+        {
+            self.hotset_profile = Some(hotset);
+            self.hotset_knee_bandwidths =
+                Some(host.estimated_uma_and_nvme_bandwidth_bytes_per_sec());
+        }
+    }
+}
+
+/// Fail-open probe for a validated local cold-tier v2 [`ExpertHotsetProfile`]
+/// (`expert-hotset.json`) matching `model_dir`'s `weights_digest` and MoE geometry.
+///
+/// Active only when `!matches!(expert_residency, ExpertResidencyPolicy::ForceResident)`,
+/// `cold_dir` is enabled, and the model supports expert streaming.
+pub fn probe_local_expert_hotset(
+    model_dir: &Path,
+    profile: &ModelProfile,
+    expert_residency: ExpertResidencyPolicy,
+    cold_dir: Option<&Path>,
+) -> Option<ExpertHotsetProfile> {
+    if matches!(expert_residency, ExpertResidencyPolicy::ForceResident)
+        || !profile.architecture.supports_expert_streaming()
+        || profile.moe_layer_specs.is_empty()
+    {
+        return None;
+    }
+    let cold_root = cold_dir.filter(|p| !p.as_os_str().is_empty())?;
+    if !cold_root.is_dir() {
+        return None;
+    }
+
+    const MAX_COLD_NAMESPACE_DIRS: usize = 256;
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    let direct = cold_root.join(blocks::EXPERT_HOTSET_FILENAME);
+    if direct.is_file() {
+        let mtime = std::fs::metadata(&direct)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        candidates.push((mtime, direct));
+    }
+    if let Ok(entries) = std::fs::read_dir(cold_root) {
+        let mut scanned = 0usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            scanned += 1;
+            if scanned > MAX_COLD_NAMESPACE_DIRS {
+                break;
+            }
+            let hotset_path = path.join(blocks::EXPERT_HOTSET_FILENAME);
+            if hotset_path.is_file() {
+                let mtime = std::fs::metadata(&hotset_path)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                candidates.push((mtime, hotset_path));
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    // Check most recently modified profiles first (deterministic path tie-breaker).
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let num_layers = profile.moe_layer_specs.len();
+    let num_experts = profile.moe_layer_specs[0].num_experts;
+    let top_k = profile.moe_layer_specs[0].top_k;
+    if num_layers == 0 || num_experts == 0 || top_k == 0 {
+        return None;
+    }
+
+    // Prefilter candidate JSON files by size (<= 64 MiB) and `(version >= 2,
+    // num_layers, num_experts)` across all streaming MoE architectures before
+    // computing weight digests, avoiding unbounded JSON parsing or multi-GB
+    // shard hashing when no valid v2 candidate matches.
+    let any_geometry_match = candidates.iter().any(|(_, path)| {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        const MAX_HOTSET_PREFILTER_BYTES: u64 = 64 * 1024 * 1024;
+        if meta.len() > MAX_HOTSET_PREFILTER_BYTES {
+            return false;
+        }
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return false;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            return false;
+        };
+        val.get("version").and_then(Value::as_u64).unwrap_or(0) >= 2
+            && val.get("num_layers").and_then(Value::as_u64) == Some(num_layers as u64)
+            && val.get("num_experts").and_then(Value::as_u64) == Some(num_experts as u64)
+    });
+    if !any_geometry_match {
+        return None;
+    }
+
+    let weights_digest = resolve_local_weights_digest_for_hotset(model_dir, profile.architecture)?;
+    for (_, path) in candidates {
+        if let Some(loaded) = ExpertHotsetProfile::load_validated_with_top_k(
+            &path,
+            &weights_digest,
+            num_layers,
+            num_experts,
+            top_k,
+        ) {
+            if loaded.layers.iter().any(|l| !l.sorted_mass.is_empty()) {
+                return Some(loaded);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_local_weights_digest_for_hotset(
+    model_dir: &Path,
+    arch: ModelArchitecture,
+) -> Option<String> {
+    match arch {
+        ModelArchitecture::Qwen4Moe => qwen4::Qwen4Weights::open(model_dir)
+            .ok()
+            .map(|w| w.weight_identity().to_string()),
+        ModelArchitecture::MiniCpm5Moe => minicpm5::MiniCpm5Config::load(model_dir)
+            .ok()
+            .and_then(|cfg| minicpm5::MiniCpm5Weights::open(model_dir, cfg).ok())
+            .map(|w| {
+                let mut hex = String::with_capacity(64);
+                for byte in w.header_digest() {
+                    use std::fmt::Write as _;
+                    let _ = write!(&mut hex, "{byte:02x}");
+                }
+                hex
+            }),
+        ModelArchitecture::CloverMoe => clover::CloverWeights::open(model_dir)
+            .ok()
+            .map(|w| w.weight_identity().to_string()),
+        ModelArchitecture::Inkling2Loop => inkling2::Inkling2Weights::open(model_dir)
+            .ok()
+            .and_then(|w| w.weight_identity().ok()),
+        ModelArchitecture::Hy4Flash => hy4_flash::Hy4Weights::open(model_dir)
+            .ok()
+            .and_then(|w| w.weight_identity().ok()),
+        _ => None,
+    }
 }
 
 impl Default for PlannerConstraints {
@@ -726,8 +1138,10 @@ impl Default for PlannerConstraints {
             speculative_disabled: false,
             external_drafter_bytes: 0,
             lookup_window_tokens: 131_072,
-            expert_residency: inkling2::ExpertResidencyPolicy::Auto,
+            expert_residency: ExpertResidencyPolicy::Auto,
             mode: PlannerMode::Serve,
+            hotset_profile: None,
+            hotset_knee_bandwidths: None,
         }
     }
 }
@@ -761,6 +1175,17 @@ pub struct RuntimePlan {
     pub cached_state_format: CachedStateFormat,
     pub concurrency: usize,
     pub expert_streaming_expected: bool,
+    /// Planned MoE expert slot pool + shared staging budget (`Some(bytes)` when
+    /// streamed under `Auto` or `CappedBytes`; `None` for non-MoE models or
+    /// `ForceResident`).
+    pub expert_pool_budget_bytes: Option<u64>,
+    /// Optional `Auto`-only expert pool cap to forward into
+    /// `EngineOpenOptions::with_auto_expert_pool_cap_bytes(...)`.
+    pub auto_expert_pool_cap_bytes: Option<usize>,
+    /// Whether an `Auto` streamed plan achieves full Identity-Slot capacity
+    /// (`pool_bytes >= routed_expert_weight_bytes + shared_staging_bytes`) and
+    /// promotes in-place to `FullResident` once populated.
+    pub expert_identity_full_capacity: bool,
     pub effective_weight_bytes: u64,
     pub drafter_weight_bytes: u64,
     pub kv_bytes_per_token: u64,
@@ -774,7 +1199,142 @@ pub struct RuntimePlan {
     pub context_matrix: Vec<ContextMatrixRow>,
 }
 
-/// Pure, deterministic physical solver for Genie's runtime configuration.
+/// Resolved physical MoE geometry bounds for a streamable MoE [`ModelProfile`].
+struct MoeGeometryBounds {
+    non_expert_bytes: u64,
+    routed_expert_bytes: u64,
+    shared_staging_bytes: u64,
+    moe_min_bytes: u64,
+    layer_specs: Vec<LayerExpertSpec>,
+}
+
+impl MoeGeometryBounds {
+    fn from_model(model: &ModelProfile) -> Option<Self> {
+        if !model.architecture.supports_expert_streaming() {
+            return None;
+        }
+        let non_expert_bytes = model.non_expert_weight_bytes?;
+        let routed_expert_bytes = model.routed_expert_weight_bytes?;
+        if routed_expert_bytes == 0 {
+            return None;
+        }
+        let shared_staging_bytes = model.moe_shared_staging_bytes;
+        if model.moe_layer_specs.is_empty() {
+            // Without per-layer geometry (num_experts/top_k), wave and B_moe_min
+            // sizing cannot be derived cleanly; fall back to non-streamed planning
+            // rather than inventing a degenerate 1-expert floor.
+            return None;
+        }
+        let layer_specs = model.moe_layer_specs.clone();
+        let routed_plus_staging = routed_expert_bytes.saturating_add(shared_staging_bytes);
+        let moe_min_bytes =
+            blocks::moe_min_working_set_bytes(&layer_specs, shared_staging_bytes as usize)
+                .map(|b| (b as u64).min(routed_plus_staging))
+                .unwrap_or(routed_plus_staging);
+        Some(Self {
+            non_expert_bytes,
+            routed_expert_bytes,
+            shared_staging_bytes,
+            moe_min_bytes,
+            layer_specs,
+        })
+    }
+
+    fn routed_plus_staging_bytes(&self) -> u64 {
+        self.routed_expert_bytes
+            .saturating_add(self.shared_staging_bytes)
+    }
+
+    /// Physical pool bytes required so every routed MoE layer holds at least
+    /// `ceil(E_l / target_waves)` slots (clamped to `[top_k_l, E_l]`).
+    fn wave_target_pool_bytes(&self, target_waves: usize) -> u64 {
+        let w = target_waves.max(1);
+        let routed_plus_staging = self.routed_plus_staging_bytes();
+        if w == 1 {
+            return routed_plus_staging;
+        }
+        let mut sum = self.shared_staging_bytes;
+        for spec in &self.layer_specs {
+            let slots = spec
+                .num_experts
+                .div_ceil(w)
+                .clamp(spec.top_k, spec.num_experts);
+            let layer_bytes = (slots as u64).saturating_mul(spec.bytes_per_expert as u64);
+            sum = sum.saturating_add(layer_bytes);
+        }
+        sum.clamp(self.moe_min_bytes, routed_plus_staging)
+    }
+
+    /// Worst-case cold prefill wave count `W_prefill = max_l ceil(E_l / S_l)`
+    /// for a candidate expert-pool budget (`1` when full Identity-Slot capacity
+    /// fits, `usize::MAX` if below `B_moe_min`).
+    fn estimate_prefill_waves(&self, pool_budget_bytes: u64) -> usize {
+        let routed_plus_staging = self.routed_plus_staging_bytes();
+        if pool_budget_bytes >= routed_plus_staging {
+            return 1;
+        }
+        if pool_budget_bytes < self.moe_min_bytes {
+            return usize::MAX;
+        }
+        let slot_budget =
+            usize::try_from(pool_budget_bytes.saturating_sub(self.shared_staging_bytes))
+                .unwrap_or(usize::MAX);
+        let slots = blocks::distribute_layer_slots(&self.layer_specs, slot_budget);
+        self.layer_specs
+            .iter()
+            .zip(slots.iter())
+            .map(|(spec, &s)| spec.num_experts.div_ceil(s.max(1)))
+            .max()
+            .unwrap_or(1)
+    }
+
+    fn sustain_bytes(
+        &self,
+        model: &ModelProfile,
+        drafter_weight_bytes: u64,
+        constraints: &PlannerConstraints,
+        concurrency: usize,
+    ) -> u64 {
+        let workload = if model.kind == ModelKind::Decision {
+            MoeStepWorkload::Decision
+        } else if !constraints.speculative_disabled
+            && (drafter_weight_bytes > 0 || model.architecture == ModelArchitecture::CloverMoe)
+        {
+            MoeStepWorkload::SpeculativeGeneration {
+                max_spec_width: MAX_SPEC_BURST_WIDTH,
+            }
+        } else {
+            MoeStepWorkload::Generation {
+                concurrency: concurrency.max(1),
+            }
+        };
+        let hotset_knee = constraints.hotset_profile.as_ref().and_then(|profile| {
+            constraints
+                .hotset_knee_bandwidths
+                .map(|(uma_bw, nvme_bw)| HotsetKneeInputs {
+                    profile,
+                    trunk_bytes: usize::try_from(
+                        self.non_expert_bytes.saturating_add(drafter_weight_bytes),
+                    )
+                    .unwrap_or(usize::MAX),
+                    uma_bandwidth_bytes_per_sec: uma_bw,
+                    nvme_bandwidth_bytes_per_sec: nvme_bw,
+                })
+        });
+        let routed_plus_staging = self.routed_plus_staging_bytes();
+        blocks::moe_sustain_working_set_bytes(
+            &self.layer_specs,
+            self.shared_staging_bytes as usize,
+            workload.step_width(),
+            hotset_knee,
+        )
+        .map(|b| (b as u64).clamp(self.moe_min_bytes, routed_plus_staging))
+        .unwrap_or(self.moe_min_bytes)
+    }
+}
+
+/// Pure, deterministic Context-First Default-Lazy two-phase solver for Genie's
+/// runtime configuration.
 pub fn plan_runtime(
     host: &HostProfile,
     model: &ModelProfile,
@@ -800,15 +1360,23 @@ pub fn plan_runtime(
         constraints.lookup_window_tokens
     };
 
-    let (effective_weight_bytes, expert_streaming_expected) = resolve_effective_weights(
-        host,
-        model,
-        drafter_weight_bytes,
-        constraints.expert_residency,
-    );
-
     let safe_budget = host.safe_budget_bytes();
-    let weights_total = effective_weight_bytes.saturating_add(drafter_weight_bytes);
+    let anon_ceil = host.anon_vm_ceiling_bytes();
+    // Plan each model against the full host UMA budget without static 1/N
+    // halving under `--max-loaded-models >= 2`: when combined footprints fit
+    // (e.g. a 35B MoE + a small ASR/decision model, or models with explicit
+    // `GENIE_EXPERT_CACHE_BYTES` caps), ModelManager keeps both resident;
+    // when two large models exceed safe UMA, ModelManager evicts the idle
+    // model cleanly so the active model retains full context and W=1 speed.
+    let moe_bounds = MoeGeometryBounds::from_model(model);
+    let is_auto_streamed =
+        moe_bounds.is_some() && matches!(constraints.expert_residency, ExpertResidencyPolicy::Auto);
+    let base_budget = if is_auto_streamed {
+        safe_budget.min(anon_ceil)
+    } else {
+        safe_budget
+    };
+    let phase1_budget = base_budget;
 
     let kv_candidates: Vec<KvFormat> = match constraints.kv_format {
         Some(explicit) => vec![explicit],
@@ -860,85 +1428,189 @@ pub fn plan_runtime(
         .context
         .map_or_else(|| model.max_configurable_context(), |c| c.max(1));
 
-    let mut chosen: Option<(KvFormat, CachedStateFormat, ActivationFormat, usize, usize)> = None;
-    let mut fallback: Option<(KvFormat, CachedStateFormat, ActivationFormat, usize, usize)> = None;
-
-    for &(kv, cached, act) in &tiers {
-        for &conc in &conc_candidates {
-            let max_ctx = max_context_for_config(
+    // Phase 1: Solve (kv_format, cached_state_format, activation_format, concurrency, context).
+    let (kv_format, cached_state_format, activation_format, concurrency, context) =
+        match (&moe_bounds, constraints.expert_residency) {
+            (Some(bounds), ExpertResidencyPolicy::Auto) => solve_auto_moe_joint(
+                bounds,
                 host,
                 model,
-                effective_weight_bytes,
                 drafter_weight_bytes,
-                kv,
-                cached,
-                conc,
-                constraints.prefix_cache_enabled,
-                constraints.speculative_disabled,
-                constraints.mode,
+                &tiers,
+                &conc_candidates,
+                constraints,
+                effective_lookup_window,
+                phase1_budget,
+                safe_budget,
+                anon_ceil,
+                max_cap,
+                target_context,
+            ),
+            (Some(bounds), ExpertResidencyPolicy::CappedBytes(cap)) => {
+                let moe_reserve =
+                    (cap as u64).clamp(bounds.moe_min_bytes, bounds.routed_plus_staging_bytes());
+                let phase1_weights = bounds.non_expert_bytes.saturating_add(moe_reserve);
+                search_phase1_tiers(
+                    phase1_budget,
+                    host.supports_tensor_ops,
+                    model,
+                    phase1_weights,
+                    drafter_weight_bytes,
+                    &tiers,
+                    &conc_candidates,
+                    constraints,
+                    effective_lookup_window,
+                    max_cap,
+                    target_context,
+                    constraints.context,
+                )
+            }
+            (Some(bounds), ExpertResidencyPolicy::ForceResident) => {
+                let full_weights = bounds
+                    .non_expert_bytes
+                    .saturating_add(bounds.routed_expert_bytes);
+                search_phase1_tiers(
+                    phase1_budget,
+                    host.supports_tensor_ops,
+                    model,
+                    full_weights,
+                    drafter_weight_bytes,
+                    &tiers,
+                    &conc_candidates,
+                    constraints,
+                    effective_lookup_window,
+                    max_cap,
+                    target_context,
+                    constraints.context,
+                )
+            }
+            (None, _) => search_phase1_tiers(
+                phase1_budget,
+                host.supports_tensor_ops,
+                model,
+                model.resident_weight_bytes,
+                drafter_weight_bytes,
+                &tiers,
+                &conc_candidates,
+                constraints,
                 effective_lookup_window,
                 max_cap,
-            );
-            let effective_ctx = if let Some(explicit_ctx) = constraints.context {
-                explicit_ctx
+                target_context,
+                constraints.context,
+            ),
+        };
+
+    // Phase 2: Post-Context Elastic Pool Expansion.
+    let non_moe_runtime_bytes = if let Some(ref bounds) = moe_bounds {
+        estimate_non_moe_runtime_bytes(
+            model,
+            bounds.non_expert_bytes,
+            drafter_weight_bytes,
+            kv_format,
+            cached_state_format,
+            concurrency,
+            context,
+            constraints.prefix_cache_enabled,
+            constraints.speculative_disabled,
+            constraints.mode,
+            effective_lookup_window,
+        )
+    } else {
+        0
+    };
+
+    let (
+        effective_weight_bytes,
+        expert_streaming_expected,
+        expert_pool_budget_bytes,
+        auto_expert_pool_cap_bytes,
+        expert_identity_full_capacity,
+        cap_below_moe_min,
+        auto_pool_underflow,
+    ) = match (&moe_bounds, constraints.expert_residency) {
+        (Some(bounds), ExpertResidencyPolicy::ForceResident) => (
+            bounds
+                .non_expert_bytes
+                .saturating_add(bounds.routed_expert_bytes),
+            false,
+            None,
+            None,
+            false,
+            false,
+            false,
+        ),
+        (Some(bounds), ExpertResidencyPolicy::CappedBytes(cap)) => {
+            let cap_u64 = cap as u64;
+            let routed_plus_staging = bounds.routed_plus_staging_bytes();
+            let usable_headroom = host
+                .usable_uma_bytes()
+                .saturating_sub(non_moe_runtime_bytes);
+            let effective_cap = cap_u64.min(routed_plus_staging).min(usable_headroom);
+            let below_min = effective_cap < bounds.moe_min_bytes;
+            let pool_bytes = if below_min {
+                bounds.moe_min_bytes
             } else {
-                max_ctx.min(target_context)
+                effective_cap
             };
-            let fits_target = max_ctx >= target_context && weights_total <= safe_budget;
-            if fits_target && chosen.is_none() {
-                chosen = Some((kv, cached, act, conc, effective_ctx));
-                break;
-            }
-            // Track best fallback (highest positive context, breaking ties by higher concurrency).
-            if max_ctx > 0 {
-                let replace_fallback = match fallback {
-                    None => true,
-                    Some((_, _, _, prev_c, prev_ctx)) => {
-                        max_ctx > prev_ctx || (max_ctx == prev_ctx && conc > prev_c)
-                    }
-                };
-                if replace_fallback {
-                    fallback = Some((kv, cached, act, conc, effective_ctx));
+            (
+                bounds.non_expert_bytes.saturating_add(pool_bytes),
+                true,
+                Some(pool_bytes),
+                None,
+                false,
+                below_min,
+                false,
+            )
+        }
+        (Some(bounds), ExpertResidencyPolicy::Auto) => {
+            let b_sustain_final =
+                bounds.sustain_bytes(model, drafter_weight_bytes, constraints, concurrency);
+            let routed_plus_staging = bounds.routed_plus_staging_bytes();
+            match blocks::post_context_auto_pool_budget_bytes(
+                usize::try_from(safe_budget).unwrap_or(usize::MAX),
+                usize::try_from(anon_ceil).unwrap_or(usize::MAX),
+                usize::try_from(non_moe_runtime_bytes).unwrap_or(usize::MAX),
+                usize::try_from(bounds.moe_min_bytes).unwrap_or(usize::MAX),
+                usize::try_from(b_sustain_final).unwrap_or(usize::MAX),
+                usize::try_from(routed_plus_staging).unwrap_or(usize::MAX),
+                PLANNER_SINGLE_MODEL_CO_RESIDENCY,
+            ) {
+                Some(target) => {
+                    let pool_u64 = target as u64;
+                    let is_identity_full = pool_u64 >= routed_plus_staging;
+                    (
+                        bounds.non_expert_bytes.saturating_add(pool_u64),
+                        true,
+                        Some(pool_u64),
+                        Some(target),
+                        is_identity_full,
+                        false,
+                        false,
+                    )
                 }
+                None => (
+                    bounds.non_expert_bytes.saturating_add(bounds.moe_min_bytes),
+                    true,
+                    Some(bounds.moe_min_bytes),
+                    Some(usize::try_from(bounds.moe_min_bytes).unwrap_or(usize::MAX)),
+                    false,
+                    false,
+                    true,
+                ),
             }
         }
-        if chosen.is_some() {
-            break;
-        }
-    }
+        (None, _) => (
+            model.resident_weight_bytes,
+            false,
+            None,
+            None,
+            false,
+            false,
+            false,
+        ),
+    };
 
-    let min_kv = constraints.kv_format.unwrap_or_else(|| {
-        if model.architecture.supports_int8_kv() {
-            KvFormat::Int8
-        } else {
-            KvFormat::Bf16
-        }
-    });
-    let min_cached = constraints.cached_state_format.unwrap_or_else(|| {
-        if model.architecture.has_gdn_cached_state() && min_kv == KvFormat::Int8 {
-            CachedStateFormat::Int8
-        } else {
-            CachedStateFormat::Exact
-        }
-    });
-    let min_act = constraints.activation_format.unwrap_or_else(|| {
-        if host.supports_tensor_ops
-            && (min_kv == KvFormat::Int8 || model.kind == ModelKind::Decision)
-        {
-            ActivationFormat::Auto
-        } else {
-            ActivationFormat::Bf16
-        }
-    });
-    let (kv_format, cached_state_format, activation_format, concurrency, context) =
-        chosen.or(fallback).unwrap_or((
-            min_kv,
-            min_cached,
-            min_act,
-            constraints.concurrency.unwrap_or(1).max(1),
-            constraints.context.unwrap_or(PLANNER_CONTEXT_ALIGN).max(1),
-        ));
-
+    let weights_total = effective_weight_bytes.saturating_add(drafter_weight_bytes);
     let kv_bytes_per_token = model.kv_bytes_per_token(kv_format);
     let prefix_cache_budget_bytes = compute_prefix_cache_budget(
         host,
@@ -966,9 +1638,11 @@ pub fn plan_runtime(
         constraints.mode,
         effective_lookup_window,
     );
-    let fits_safe_budget = estimated_peak_uma_bytes
-        <= safe_budget.saturating_add(SCRATCH_RESERVE_BYTES)
-        && weights_total <= safe_budget;
+    let effective_peak_budget = base_budget.saturating_add(SCRATCH_RESERVE_BYTES);
+    let fits_safe_budget = !cap_below_moe_min
+        && !auto_pool_underflow
+        && estimated_peak_uma_bytes <= effective_peak_budget
+        && weights_total <= phase1_budget;
     let hits_target_context = context >= target_context && fits_safe_budget;
     let remaining_system_uma_bytes = host
         .total_uma_bytes
@@ -989,7 +1663,7 @@ pub fn plan_runtime(
                 hub::format_bytes(host.reserved_for_system_bytes()),
             ));
         }
-    } else if weights_total <= safe_budget {
+    } else if weights_total <= phase1_budget && !auto_pool_underflow && !cap_below_moe_min {
         rationale.push(format!(
             "Tight UMA: stepped down to {} KV, concurrency {} to maximize context at {} (target was {})",
             kv_format,
@@ -1003,8 +1677,23 @@ pub fn plan_runtime(
             .push("Selected auto activations (Apple10 Metal 4 TensorOps W4A8 prefill)".to_string());
     }
     if expert_streaming_expected {
-        rationale
-            .push("Enabled MoE expert streaming so routed experts stay within UMA".to_string());
+        if let (Some(pool_bytes), Some(ref bounds)) = (expert_pool_budget_bytes, &moe_bounds) {
+            if expert_identity_full_capacity {
+                rationale.push(format!(
+                    "Default-lazy MoE streaming (Identity-Slot full capacity {}; promotes in-place to FullResident once populated)",
+                    hub::format_bytes(pool_bytes),
+                ));
+            } else {
+                rationale.push(format!(
+                    "Context-first MoE expert streaming ({} pool / {} routed experts)",
+                    hub::format_bytes(pool_bytes),
+                    hub::format_bytes(bounds.routed_expert_bytes),
+                ));
+            }
+        } else {
+            rationale
+                .push("Enabled MoE expert streaming so routed experts stay within UMA".to_string());
+        }
     }
     if model.architecture == ModelArchitecture::CloverMoe
         && !constraints.speculative_disabled
@@ -1041,16 +1730,22 @@ pub fn plan_runtime(
         }
     }
 
-    let warning = if weights_total > safe_budget {
-        let shortfall = weights_total.saturating_sub(safe_budget);
+    let warning = if cap_below_moe_min {
+        let req = moe_bounds.as_ref().map_or(0, |b| b.moe_min_bytes);
+        Some(format!(
+            "Expert cache cap cannot fit the single-wave MoE floor ({}); raise GENIE_EXPERT_CACHE_BYTES or lower context/concurrency.",
+            hub::format_bytes(req),
+        ))
+    } else if weights_total > phase1_budget {
+        let shortfall = weights_total.saturating_sub(phase1_budget);
         if model.architecture == ModelArchitecture::MuseGlimmer
             && drafter_weight_bytes > 0
-            && effective_weight_bytes <= safe_budget
+            && effective_weight_bytes <= phase1_budget
         {
             Some(format!(
                 "Resident weights + drafter ({}) exceed safe UMA budget ({}) by {}; retry with --no-speculative to omit the {} drafter and fit within UMA.",
                 hub::format_bytes(weights_total),
-                hub::format_bytes(safe_budget),
+                hub::format_bytes(phase1_budget),
                 hub::format_bytes(shortfall),
                 hub::format_bytes(drafter_weight_bytes),
             ))
@@ -1058,7 +1753,7 @@ pub fn plan_runtime(
             Some(format!(
                 "Resident weights ({}) exceed safe UMA budget ({}) by {}; running this model will pressure macOS memory.",
                 hub::format_bytes(weights_total),
-                hub::format_bytes(safe_budget),
+                hub::format_bytes(phase1_budget),
                 hub::format_bytes(shortfall),
             ))
         }
@@ -1066,7 +1761,7 @@ pub fn plan_runtime(
         Some(format!(
             "Requested configuration peaks at {}, exceeding safe UMA budget ({}).",
             hub::format_bytes(estimated_peak_uma_bytes),
-            hub::format_bytes(safe_budget.saturating_add(SCRATCH_RESERVE_BYTES)),
+            hub::format_bytes(effective_peak_budget),
         ))
     } else {
         None
@@ -1088,23 +1783,71 @@ pub fn plan_runtime(
         };
         let mut cells = Vec::with_capacity(MATRIX_CONCURRENCIES.len());
         for &m_conc in MATRIX_CONCURRENCIES {
-            let m_ctx = max_context_for_config(
-                host,
-                model,
-                effective_weight_bytes,
-                drafter_weight_bytes,
-                m_kv,
-                m_cached,
-                m_conc,
-                constraints.prefix_cache_enabled,
-                constraints.speculative_disabled,
-                constraints.mode,
-                effective_lookup_window,
-                matrix_cap,
-            );
+            let (m_ctx, m_weights) = match (&moe_bounds, constraints.expert_residency) {
+                (Some(bounds), ExpertResidencyPolicy::Auto) => {
+                    let b_sustain =
+                        bounds.sustain_bytes(model, drafter_weight_bytes, constraints, m_conc);
+                    let cell_ctx = max_context_for_budget(
+                        phase1_budget,
+                        model,
+                        bounds.non_expert_bytes.saturating_add(bounds.moe_min_bytes),
+                        drafter_weight_bytes,
+                        m_kv,
+                        m_cached,
+                        m_conc,
+                        constraints.prefix_cache_enabled,
+                        constraints.speculative_disabled,
+                        constraints.mode,
+                        effective_lookup_window,
+                        matrix_cap,
+                    );
+                    let cell_non_moe = estimate_non_moe_runtime_bytes(
+                        model,
+                        bounds.non_expert_bytes,
+                        drafter_weight_bytes,
+                        m_kv,
+                        m_cached,
+                        m_conc,
+                        cell_ctx,
+                        constraints.prefix_cache_enabled,
+                        constraints.speculative_disabled,
+                        constraints.mode,
+                        effective_lookup_window,
+                    );
+                    let cell_pool = blocks::post_context_auto_pool_budget_bytes(
+                        usize::try_from(safe_budget).unwrap_or(usize::MAX),
+                        usize::try_from(anon_ceil).unwrap_or(usize::MAX),
+                        usize::try_from(cell_non_moe).unwrap_or(usize::MAX),
+                        usize::try_from(bounds.moe_min_bytes).unwrap_or(usize::MAX),
+                        usize::try_from(b_sustain).unwrap_or(usize::MAX),
+                        usize::try_from(bounds.routed_plus_staging_bytes()).unwrap_or(usize::MAX),
+                        PLANNER_SINGLE_MODEL_CO_RESIDENCY,
+                    )
+                    .map(|p| p as u64)
+                    .unwrap_or(bounds.moe_min_bytes);
+                    (cell_ctx, bounds.non_expert_bytes.saturating_add(cell_pool))
+                }
+                _ => {
+                    let cell_ctx = max_context_for_budget(
+                        phase1_budget,
+                        model,
+                        effective_weight_bytes,
+                        drafter_weight_bytes,
+                        m_kv,
+                        m_cached,
+                        m_conc,
+                        constraints.prefix_cache_enabled,
+                        constraints.speculative_disabled,
+                        constraints.mode,
+                        effective_lookup_window,
+                        matrix_cap,
+                    );
+                    (cell_ctx, effective_weight_bytes)
+                }
+            };
             let m_peak = estimate_peak_uma_bytes(
                 model,
-                effective_weight_bytes,
+                m_weights,
                 drafter_weight_bytes,
                 m_kv,
                 m_cached,
@@ -1119,7 +1862,8 @@ pub fn plan_runtime(
                 concurrency: m_conc,
                 max_context: m_ctx,
                 estimated_peak_uma_bytes: m_peak,
-                hits_target: m_ctx >= target_context && weights_total <= safe_budget,
+                hits_target: m_ctx >= target_context
+                    && m_weights.saturating_add(drafter_weight_bytes) <= phase1_budget,
             });
         }
         context_matrix.push(ContextMatrixRow {
@@ -1139,6 +1883,9 @@ pub fn plan_runtime(
         cached_state_format,
         concurrency,
         expert_streaming_expected,
+        expert_pool_budget_bytes,
+        auto_expert_pool_cap_bytes,
+        expert_identity_full_capacity,
         effective_weight_bytes,
         drafter_weight_bytes,
         kv_bytes_per_token,
@@ -1151,6 +1898,324 @@ pub fn plan_runtime(
         warning,
         context_matrix,
     }
+}
+
+fn fallback_minimal_choice(
+    supports_tensor_ops: bool,
+    model: &ModelProfile,
+    constraints: &PlannerConstraints,
+) -> (KvFormat, CachedStateFormat, ActivationFormat, usize, usize) {
+    let min_kv = constraints.kv_format.unwrap_or_else(|| {
+        if model.architecture.supports_int8_kv() {
+            KvFormat::Int8
+        } else {
+            KvFormat::Bf16
+        }
+    });
+    let min_cached = constraints.cached_state_format.unwrap_or_else(|| {
+        if model.architecture.has_gdn_cached_state() && min_kv == KvFormat::Int8 {
+            CachedStateFormat::Int8
+        } else {
+            CachedStateFormat::Exact
+        }
+    });
+    let min_act = constraints.activation_format.unwrap_or_else(|| {
+        if supports_tensor_ops && (min_kv == KvFormat::Int8 || model.kind == ModelKind::Decision) {
+            ActivationFormat::Auto
+        } else {
+            ActivationFormat::Bf16
+        }
+    });
+    (
+        min_kv,
+        min_cached,
+        min_act,
+        constraints.concurrency.unwrap_or(1).max(1),
+        constraints.context.unwrap_or(PLANNER_CONTEXT_ALIGN).max(1),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Wave-First Joint UMA solver for `ExpertResidencyPolicy::Auto` sparse MoE models.
+///
+/// Jointly evaluates `(kv_format, cached_state_format, activation_format, concurrency,
+/// context)` against the real Phase-2 expert-pool budget (`post_context_auto_pool_budget_bytes`)
+/// and physical prefill wave count (`W_prefill = max_l ceil(E_l / S_l)`), prioritizing:
+/// 1. Context viability (exact explicit `--context`, or `>= 32K` viable / `>= 16K` minimal session)
+/// 2. Single-wave decode/verify burst sustainability (`pool_bytes >= B_moe_sustain(concurrency)`)
+/// 3. Minimum prefill wave count `W_prefill` (`1` = Identity-Slot full residency, trading down
+///    `concurrency` / precision when needed to avoid multi-wave compute fragmentation)
+/// 4. Maximum context window up to `target_context`
+/// 5. Highest KV/state precision (`BF16+Exact` > `BF16+Int8` > `Int8`)
+/// 6. Highest `concurrency` (`8 > 4 > 2 > 1`) and largest expert-pool budget.
+fn solve_auto_moe_joint(
+    bounds: &MoeGeometryBounds,
+    host: &HostProfile,
+    model: &ModelProfile,
+    drafter_weight_bytes: u64,
+    tiers: &[(KvFormat, CachedStateFormat, ActivationFormat)],
+    conc_candidates: &[usize],
+    constraints: &PlannerConstraints,
+    effective_lookup_window: usize,
+    phase1_budget: u64,
+    safe_budget: u64,
+    anon_ceil: u64,
+    max_cap: usize,
+    target_context: usize,
+) -> (KvFormat, CachedStateFormat, ActivationFormat, usize, usize) {
+    use std::cmp::Reverse;
+
+    const DISCRETE_WAVE_TARGETS: [usize; 4] = [1, 2, 3, 4];
+
+    let routed_plus_staging = bounds.routed_plus_staging_bytes();
+    let safe_usize = usize::try_from(safe_budget).unwrap_or(usize::MAX);
+    let anon_usize = usize::try_from(anon_ceil).unwrap_or(usize::MAX);
+    let moe_min_usize = usize::try_from(bounds.moe_min_bytes).unwrap_or(usize::MAX);
+    let routed_usize = usize::try_from(routed_plus_staging).unwrap_or(usize::MAX);
+    let minimal_ctx = MINIMAL_SESSION_CONTEXT.min(target_context);
+    let viable_ctx = VIABLE_MULTITURN_CONTEXT.min(target_context);
+
+    type RankKey = (
+        usize,          // viability bucket (explicit fit, or 2: >=32K, 1: >=16K, 0: >0)
+        bool,           // meets_sustain (pool >= B_moe_sustain(conc))
+        Reverse<usize>, // fewer prefill waves (1 = Identity-Slot full residency)
+        usize,          // effective_ctx (up to target_context)
+        Reverse<usize>, // higher precision tier (0 = BF16+Exact best)
+        usize,          // higher concurrency (8 > 4 > 2 > 1)
+        u64,            // larger expert pool tie-breaker
+    );
+    type Choice = (KvFormat, CachedStateFormat, ActivationFormat, usize, usize);
+
+    let mut best: Option<(RankKey, Choice)> = None;
+
+    let mut consider = |tier_idx: usize,
+                        kv: KvFormat,
+                        cached: CachedStateFormat,
+                        act: ActivationFormat,
+                        conc: usize,
+                        ctx: usize,
+                        fits_budget_check: bool| {
+        if ctx == 0 {
+            return;
+        }
+        let non_moe = estimate_non_moe_runtime_bytes(
+            model,
+            bounds.non_expert_bytes,
+            drafter_weight_bytes,
+            kv,
+            cached,
+            conc,
+            ctx,
+            constraints.prefix_cache_enabled,
+            constraints.speculative_disabled,
+            constraints.mode,
+            effective_lookup_window,
+        );
+        let b_sustain = bounds.sustain_bytes(model, drafter_weight_bytes, constraints, conc);
+        let pool_opt = blocks::post_context_auto_pool_budget_bytes(
+            safe_usize,
+            anon_usize,
+            usize::try_from(non_moe).unwrap_or(usize::MAX),
+            moe_min_usize,
+            usize::try_from(b_sustain).unwrap_or(usize::MAX),
+            routed_usize,
+            PLANNER_SINGLE_MODEL_CO_RESIDENCY,
+        );
+        let (pool_u64, pool_fits) = match pool_opt {
+            Some(p) => (p as u64, true),
+            None => (bounds.moe_min_bytes, false),
+        };
+        let total_fits = fits_budget_check && pool_fits;
+        let viability = if let Some(explicit_ctx) = constraints.context {
+            usize::from(total_fits && ctx >= explicit_ctx)
+        } else if !total_fits {
+            0
+        } else if ctx >= viable_ctx {
+            3
+        } else if ctx >= minimal_ctx {
+            2
+        } else {
+            1
+        };
+        let meets_sustain = total_fits && pool_u64 >= b_sustain;
+        let waves = if total_fits {
+            bounds.estimate_prefill_waves(pool_u64)
+        } else {
+            usize::MAX
+        };
+        let chosen_ctx = constraints.context.unwrap_or(ctx);
+        let key: RankKey = (
+            viability,
+            meets_sustain,
+            Reverse(waves),
+            ctx,
+            Reverse(tier_idx),
+            conc,
+            pool_u64,
+        );
+        let replace = match &best {
+            None => true,
+            Some((prev_key, _)) => key > *prev_key,
+        };
+        if replace {
+            best = Some((key, (kv, cached, act, conc, chosen_ctx)));
+        }
+    };
+
+    if let Some(explicit_ctx) = constraints.context {
+        let min_weights = bounds.non_expert_bytes.saturating_add(bounds.moe_min_bytes);
+        let min_weights_total = min_weights.saturating_add(drafter_weight_bytes);
+        for (tier_idx, &(kv, cached, act)) in tiers.iter().enumerate() {
+            for &conc in conc_candidates {
+                let max_ctx = max_context_for_budget(
+                    phase1_budget,
+                    model,
+                    min_weights,
+                    drafter_weight_bytes,
+                    kv,
+                    cached,
+                    conc,
+                    constraints.prefix_cache_enabled,
+                    constraints.speculative_disabled,
+                    constraints.mode,
+                    effective_lookup_window,
+                    max_cap,
+                );
+                let fits = max_ctx >= explicit_ctx && min_weights_total <= phase1_budget;
+                consider(
+                    tier_idx,
+                    kv,
+                    cached,
+                    act,
+                    conc,
+                    if fits { explicit_ctx } else { max_ctx.max(1) },
+                    fits,
+                );
+            }
+        }
+    } else {
+        let wave_reserves: [u64; 4] =
+            DISCRETE_WAVE_TARGETS.map(|w| bounds.wave_target_pool_bytes(w));
+        for (tier_idx, &(kv, cached, act)) in tiers.iter().enumerate() {
+            for &conc in conc_candidates {
+                let b_sustain =
+                    bounds.sustain_bytes(model, drafter_weight_bytes, constraints, conc);
+
+                // Collect unique physical MoE pool reservations to probe:
+                // discrete wave targets W in {1, 2, 3, 4}, B_moe_sustain, and
+                // linear step-down points toward B_moe_min for ultra-tight hosts.
+                let mut probe_reserves: Vec<u64> = Vec::with_capacity(6 + MOE_STEPDOWN_STEPS);
+                for &r in &wave_reserves {
+                    probe_reserves.push(r);
+                }
+                probe_reserves.push(b_sustain);
+                probe_reserves.push(bounds.moe_min_bytes);
+                let span = b_sustain.saturating_sub(bounds.moe_min_bytes);
+                if span > 0 {
+                    for step in 1..MOE_STEPDOWN_STEPS {
+                        let r = bounds.moe_min_bytes.saturating_add(
+                            span.saturating_mul(step as u64) / (MOE_STEPDOWN_STEPS as u64),
+                        );
+                        probe_reserves.push(r);
+                    }
+                }
+                probe_reserves.sort_unstable();
+                probe_reserves.dedup();
+
+                for moe_res in probe_reserves {
+                    let w = bounds.non_expert_bytes.saturating_add(moe_res);
+                    let w_total = w.saturating_add(drafter_weight_bytes);
+                    if w_total > phase1_budget {
+                        continue;
+                    }
+                    let max_ctx = max_context_for_budget(
+                        phase1_budget,
+                        model,
+                        w,
+                        drafter_weight_bytes,
+                        kv,
+                        cached,
+                        conc,
+                        constraints.prefix_cache_enabled,
+                        constraints.speculative_disabled,
+                        constraints.mode,
+                        effective_lookup_window,
+                        max_cap,
+                    );
+                    let effective_ctx = max_ctx.min(target_context);
+                    if effective_ctx > 0 {
+                        consider(tier_idx, kv, cached, act, conc, effective_ctx, true);
+                    }
+                }
+            }
+        }
+    }
+
+    best.map(|(_, choice)| choice)
+        .unwrap_or_else(|| fallback_minimal_choice(host.supports_tensor_ops, model, constraints))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_phase1_tiers(
+    budget_bytes: u64,
+    supports_tensor_ops: bool,
+    model: &ModelProfile,
+    fixed_weight_bytes: u64,
+    drafter_weight_bytes: u64,
+    tiers: &[(KvFormat, CachedStateFormat, ActivationFormat)],
+    conc_candidates: &[usize],
+    constraints: &PlannerConstraints,
+    effective_lookup_window: usize,
+    max_cap: usize,
+    target_context: usize,
+    explicit_context: Option<usize>,
+) -> (KvFormat, CachedStateFormat, ActivationFormat, usize, usize) {
+    let weights_total = fixed_weight_bytes.saturating_add(drafter_weight_bytes);
+    let mut chosen: Option<(KvFormat, CachedStateFormat, ActivationFormat, usize, usize)> = None;
+    let mut fallback: Option<(KvFormat, CachedStateFormat, ActivationFormat, usize, usize)> = None;
+
+    for &(kv, cached, act) in tiers {
+        for &conc in conc_candidates {
+            let max_ctx = max_context_for_budget(
+                budget_bytes,
+                model,
+                fixed_weight_bytes,
+                drafter_weight_bytes,
+                kv,
+                cached,
+                conc,
+                constraints.prefix_cache_enabled,
+                constraints.speculative_disabled,
+                constraints.mode,
+                effective_lookup_window,
+                max_cap,
+            );
+            let effective_ctx = explicit_context.unwrap_or_else(|| max_ctx.min(target_context));
+            let fits_target = max_ctx >= target_context && weights_total <= budget_bytes;
+            if fits_target && chosen.is_none() {
+                chosen = Some((kv, cached, act, conc, effective_ctx));
+                break;
+            }
+            if max_ctx > 0 {
+                let replace_fallback = match fallback {
+                    None => true,
+                    Some((_, _, _, prev_c, prev_ctx)) => {
+                        max_ctx > prev_ctx || (max_ctx == prev_ctx && conc > prev_c)
+                    }
+                };
+                if replace_fallback {
+                    fallback = Some((kv, cached, act, conc, effective_ctx));
+                }
+            }
+        }
+        if chosen.is_some() {
+            break;
+        }
+    }
+
+    chosen
+        .or(fallback)
+        .unwrap_or_else(|| fallback_minimal_choice(supports_tensor_ops, model, constraints))
 }
 
 /// Exact UMA planner for encoder-decoder ASR models (`cohere_asr_v2`).
@@ -1249,6 +2314,9 @@ fn plan_asr_runtime(
         cached_state_format: CachedStateFormat::Exact,
         concurrency,
         expert_streaming_expected: false,
+        expert_pool_budget_bytes: None,
+        auto_expert_pool_cap_bytes: None,
+        expert_identity_full_capacity: false,
         effective_weight_bytes,
         drafter_weight_bytes: 0,
         kv_bytes_per_token: 0,
@@ -1421,6 +2489,25 @@ pub fn format_plan_report(plan: &RuntimePlan, cli_source_flags: &str) -> String 
         ));
     }
     out.push_str(&format!("    concurrency         : {}\n", plan.concurrency));
+    if let Some(pool_bytes) = plan.expert_pool_budget_bytes {
+        if plan.expert_identity_full_capacity {
+            out.push_str(&format!(
+                "    expert-pool         : {} (lazy Identity-Slot -> FullResident)\n",
+                hub::format_bytes(pool_bytes),
+            ));
+        } else if let Some(total_routed) = plan.model.routed_expert_weight_bytes {
+            out.push_str(&format!(
+                "    expert-pool         : {} / {} routed experts (streamed)\n",
+                hub::format_bytes(pool_bytes),
+                hub::format_bytes(total_routed),
+            ));
+        } else {
+            out.push_str(&format!(
+                "    expert-pool         : {} (streamed)\n",
+                hub::format_bytes(pool_bytes),
+            ));
+        }
+    }
     out.push_str(&format!(
         "    prefix-cache hot    : {}\n",
         hub::format_bytes(plan.prefix_cache_budget_bytes),
@@ -1517,6 +2604,7 @@ pub fn format_plan_json(plan: &RuntimePlan) -> String {
             "total_uma_bytes": plan.host.total_uma_bytes,
             "working_set_bytes": plan.host.working_set_bytes,
             "safe_budget_bytes": plan.host.safe_budget_bytes(),
+            "anon_vm_ceiling_bytes": plan.host.anon_vm_ceiling_bytes(),
             "reserved_for_system_bytes": plan.host.reserved_for_system_bytes(),
         },
         "model": {
@@ -1527,6 +2615,8 @@ pub fn format_plan_json(plan: &RuntimePlan) -> String {
             "quant": plan.model.quant_label,
             "max_position_embeddings": plan.model.max_position_embeddings,
             "resident_weight_bytes": plan.effective_weight_bytes,
+            "non_expert_weight_bytes": plan.model.non_expert_weight_bytes,
+            "routed_expert_weight_bytes": plan.model.routed_expert_weight_bytes,
             "joint_head_weight_bytes": plan.model.joint_head_weight_bytes,
             "disk_backed_weight_bytes": plan.model.disk_backed_weight_bytes,
             "drafter_weight_bytes": plan.drafter_weight_bytes,
@@ -1540,6 +2630,8 @@ pub fn format_plan_json(plan: &RuntimePlan) -> String {
             "cached_state_format": plan.cached_state_format.to_string(),
             "concurrency": plan.concurrency,
             "expert_streaming": plan.expert_streaming_expected,
+            "expert_pool_budget_bytes": plan.expert_pool_budget_bytes,
+            "expert_identity_full_capacity": plan.expert_identity_full_capacity,
             "kv_bytes_per_token": plan.kv_bytes_per_token,
             "prefix_cache_budget_bytes": plan.prefix_cache_budget_bytes,
             "estimated_peak_uma_bytes": plan.estimated_peak_uma_bytes,
@@ -1646,55 +2738,9 @@ fn gdn_cache_overhead_bytes(
     cached_gdn_snapshot_bytes(model, cached_state_format).saturating_mul(concurrency.max(1) as u64)
 }
 
-fn resolve_effective_weights(
-    host: &HostProfile,
-    model: &ModelProfile,
-    drafter_weight_bytes: u64,
-    residency: inkling2::ExpertResidencyPolicy,
-) -> (u64, bool) {
-    if !model.architecture.supports_expert_streaming() {
-        return (model.resident_weight_bytes, false);
-    }
-    let (Some(non_expert), Some(routed_expert)) = (
-        model.non_expert_weight_bytes,
-        model.routed_expert_weight_bytes,
-    ) else {
-        return (model.resident_weight_bytes, false);
-    };
-    let full = non_expert.saturating_add(routed_expert);
-    let safe_budget = host.safe_budget_bytes();
-    let keep_resident = match residency {
-        inkling2::ExpertResidencyPolicy::ForceResident => true,
-        inkling2::ExpertResidencyPolicy::CappedBytes(cap) => (cap as u64) >= routed_expert,
-        inkling2::ExpertResidencyPolicy::Auto => {
-            full.saturating_add(drafter_weight_bytes)
-                .saturating_add(4 * GIB)
-                <= safe_budget
-        }
-    };
-    if keep_resident {
-        (full, false)
-    } else {
-        // Streaming holds non-expert weights + active expert LRU cache in UMA.
-        let cache_cap = match residency {
-            inkling2::ExpertResidencyPolicy::CappedBytes(cap) => cap as u64,
-            _ => safe_budget
-                .saturating_sub(non_expert)
-                .saturating_sub(drafter_weight_bytes)
-                .saturating_sub(4 * GIB)
-                .min(routed_expert / 2)
-                .max(GIB),
-        };
-        (
-            non_expert.saturating_add(cache_cap.min(routed_expert)),
-            true,
-        )
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
-fn max_context_for_config(
-    host: &HostProfile,
+fn max_context_for_budget(
+    budget_bytes: u64,
     model: &ModelProfile,
     effective_weight_bytes: u64,
     drafter_weight_bytes: u64,
@@ -1707,7 +2753,6 @@ fn max_context_for_config(
     lookup_window_tokens: usize,
     cap: usize,
 ) -> usize {
-    let safe_budget = host.safe_budget_bytes();
     let live_state_bytes = live_state_lanes(model.kind, concurrency)
         .saturating_mul(model.gdn_layers as u64)
         .saturating_mul(model.state_bytes_per_layer(kv_format));
@@ -1723,10 +2768,10 @@ fn max_context_for_config(
         .saturating_add(live_state_bytes)
         .saturating_add(lane_spec_staging)
         .saturating_add(cached_gdn_bytes);
-    if fixed_bytes >= safe_budget {
+    if fixed_bytes >= budget_bytes {
         return 0;
     }
-    let remaining = safe_budget - fixed_bytes;
+    let remaining = budget_bytes - fixed_bytes;
     let kv_per_tok = model.kv_bytes_per_token(kv_format);
     if model.full_attention_layers == 0 || kv_per_tok == 0 {
         return if cap < PLANNER_CONTEXT_ALIGN {
@@ -1766,9 +2811,9 @@ fn max_context_for_config(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn estimate_peak_uma_bytes(
+fn estimate_non_moe_runtime_bytes(
     model: &ModelProfile,
-    effective_weight_bytes: u64,
+    non_expert_weight_bytes: u64,
     drafter_weight_bytes: u64,
     kv_format: KvFormat,
     cached_state_format: CachedStateFormat,
@@ -1793,14 +2838,43 @@ fn estimate_peak_uma_bytes(
     let kv_pool_bytes = (context as u64)
         .saturating_mul(model.kv_bytes_per_token(kv_format))
         .saturating_mul(pool_factor(model.kind, mode, prefix_cache_enabled));
-    effective_weight_bytes
+    non_expert_weight_bytes
         .saturating_add(drafter_weight_bytes)
         .saturating_add(live_state_bytes)
         .saturating_add(lane_spec_staging)
         .saturating_add(cached_gdn_bytes)
         .saturating_add(lookup_bytes)
         .saturating_add(kv_pool_bytes)
-        .saturating_add(SCRATCH_RESERVE_BYTES)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn estimate_peak_uma_bytes(
+    model: &ModelProfile,
+    effective_weight_bytes: u64,
+    drafter_weight_bytes: u64,
+    kv_format: KvFormat,
+    cached_state_format: CachedStateFormat,
+    concurrency: usize,
+    context: usize,
+    prefix_cache_enabled: bool,
+    speculative_disabled: bool,
+    mode: PlannerMode,
+    lookup_window_tokens: usize,
+) -> u64 {
+    estimate_non_moe_runtime_bytes(
+        model,
+        effective_weight_bytes,
+        drafter_weight_bytes,
+        kv_format,
+        cached_state_format,
+        concurrency,
+        context,
+        prefix_cache_enabled,
+        speculative_disabled,
+        mode,
+        lookup_window_tokens,
+    )
+    .saturating_add(SCRATCH_RESERVE_BYTES)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1944,6 +3018,8 @@ fn build_profile_from_config(
     disk_backed_label: Option<&'static str>,
     non_expert_weight_bytes: Option<u64>,
     routed_expert_weight_bytes: Option<u64>,
+    moe_layer_specs: Vec<LayerExpertSpec>,
+    moe_shared_staging_bytes: u64,
     bundled_speculator_bytes: u64,
     bundled_speculator_label: Option<String>,
     total_download_bytes: u64,
@@ -1997,6 +3073,8 @@ fn build_profile_from_config(
                 disk_backed_label,
                 non_expert_weight_bytes,
                 routed_expert_weight_bytes,
+                moe_layer_specs,
+                moe_shared_staging_bytes,
                 bundled_speculator_bytes,
                 bundled_speculator_label,
                 total_download_bytes,
@@ -2038,6 +3116,8 @@ fn build_profile_from_config(
                 disk_backed_label,
                 non_expert_weight_bytes,
                 routed_expert_weight_bytes,
+                moe_layer_specs,
+                moe_shared_staging_bytes,
                 bundled_speculator_bytes,
                 bundled_speculator_label,
                 total_download_bytes,
@@ -2069,6 +3149,8 @@ fn build_profile_from_config(
                 disk_backed_label,
                 non_expert_weight_bytes,
                 routed_expert_weight_bytes,
+                moe_layer_specs,
+                moe_shared_staging_bytes,
                 bundled_speculator_bytes,
                 bundled_speculator_label,
                 total_download_bytes,
@@ -2131,6 +3213,8 @@ fn build_profile_from_config(
                 disk_backed_label,
                 non_expert_weight_bytes,
                 routed_expert_weight_bytes,
+                moe_layer_specs,
+                moe_shared_staging_bytes,
                 bundled_speculator_bytes,
                 bundled_speculator_label,
                 total_download_bytes,
@@ -2177,6 +3261,8 @@ fn build_profile_from_config(
                 disk_backed_label,
                 non_expert_weight_bytes,
                 routed_expert_weight_bytes,
+                moe_layer_specs: Vec::new(),
+                moe_shared_staging_bytes: 0,
                 bundled_speculator_bytes,
                 bundled_speculator_label,
                 total_download_bytes,
@@ -2214,6 +3300,8 @@ fn build_profile_from_config(
                 disk_backed_label,
                 non_expert_weight_bytes,
                 routed_expert_weight_bytes,
+                moe_layer_specs,
+                moe_shared_staging_bytes,
                 bundled_speculator_bytes,
                 bundled_speculator_label,
                 total_download_bytes,
@@ -2257,6 +3345,8 @@ fn build_profile_from_config(
                 disk_backed_label,
                 non_expert_weight_bytes,
                 routed_expert_weight_bytes,
+                moe_layer_specs: Vec::new(),
+                moe_shared_staging_bytes: 0,
                 bundled_speculator_bytes,
                 bundled_speculator_label,
                 total_download_bytes,
@@ -2290,6 +3380,8 @@ fn build_profile_from_config(
                 disk_backed_label: None,
                 non_expert_weight_bytes: None,
                 routed_expert_weight_bytes: None,
+                moe_layer_specs: Vec::new(),
+                moe_shared_staging_bytes: 0,
                 bundled_speculator_bytes: 0,
                 bundled_speculator_label: None,
                 total_download_bytes,
@@ -2298,6 +3390,997 @@ fn build_profile_from_config(
             })
         }
     }
+}
+
+/// Parsed tensor entry extracted from remote safetensors JSON headers.
+struct RemoteTensorEntry<'a> {
+    dtype: &'a str,
+    shape: Vec<usize>,
+    byte_len: u64,
+}
+
+fn flatten_remote_headers<'a>(
+    headers: &'a HashMap<String, Value>,
+) -> HashMap<&'a str, RemoteTensorEntry<'a>> {
+    let mut out = HashMap::new();
+    for header in headers.values() {
+        let Some(obj) = header.as_object() else {
+            continue;
+        };
+        for (name, meta) in obj {
+            if name == "__metadata__" {
+                continue;
+            }
+            let Some(offsets) = meta.get("data_offsets").and_then(Value::as_array) else {
+                continue;
+            };
+            if offsets.len() != 2 {
+                continue;
+            }
+            let (Some(start), Some(end)) = (offsets[0].as_u64(), offsets[1].as_u64()) else {
+                continue;
+            };
+            let dtype = meta.get("dtype").and_then(Value::as_str).unwrap_or("");
+            let shape: Vec<usize> = meta
+                .get("shape")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            out.insert(
+                name.as_str(),
+                RemoteTensorEntry {
+                    dtype,
+                    shape,
+                    byte_len: end.saturating_sub(start),
+                },
+            );
+        }
+    }
+    out
+}
+
+fn infer_affine_bits_from_packed_cols(packed_cols: usize, in_features: usize) -> Option<u32> {
+    if in_features == 0 || packed_cols == 0 {
+        return None;
+    }
+    let numerator = packed_cols.checked_mul(32)?;
+    if !numerator.is_multiple_of(in_features) {
+        return None;
+    }
+    let bits = u32::try_from(numerator / in_features).ok()?;
+    matches!(bits, 4 | 5 | 6 | 8).then_some(bits)
+}
+
+fn config_default_quant_bits(parsed_config: &Value) -> Option<u32> {
+    let q = parsed_config
+        .get("quantization")
+        .or_else(|| parsed_config.get("quantization_config"))?;
+    let bits = q.get("bits")?.as_u64()?;
+    let bits_u32 = u32::try_from(bits).ok()?;
+    matches!(bits_u32, 4 | 5 | 6 | 8).then_some(bits_u32)
+}
+
+fn slot_precision_from_config(
+    parsed_config: &Value,
+    hidden_size: usize,
+    intermediate_size: usize,
+) -> Option<MoeSlotPrecision> {
+    match config_default_quant_bits(parsed_config) {
+        Some(bits) => {
+            MoeSlotPrecision::from_affine_geometry(bits, hidden_size, intermediate_size).ok()
+        }
+        None => MoeSlotPrecision::from_bf16_geometry(hidden_size, intermediate_size).ok(),
+    }
+}
+
+struct RemoteMoeInspection {
+    resident_weight_bytes: u64,
+    disk_backed_weight_bytes: u64,
+    non_expert_weight_bytes: Option<u64>,
+    routed_expert_weight_bytes: Option<u64>,
+    moe_layer_specs: Vec<LayerExpertSpec>,
+    moe_shared_staging_bytes: u64,
+}
+
+fn infer_remote_proj_precision(
+    entry: &RemoteTensorEntry<'_>,
+    has_scales: bool,
+    in_features: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+    allow_f16: bool,
+    allow_f32: bool,
+) -> Option<MoeSlotPrecision> {
+    match entry.dtype {
+        "U32" if has_scales => entry
+            .shape
+            .last()
+            .copied()
+            .and_then(|cols| infer_affine_bits_from_packed_cols(cols, in_features))
+            .and_then(|bits| {
+                MoeSlotPrecision::from_affine_geometry(bits, hidden_size, intermediate_size).ok()
+            }),
+        "BF16" => MoeSlotPrecision::from_bf16_geometry(hidden_size, intermediate_size).ok(),
+        "F16" if allow_f16 => {
+            MoeSlotPrecision::from_bf16_geometry(hidden_size, intermediate_size).ok()
+        }
+        "F32" if allow_f32 => {
+            MoeSlotPrecision::from_f32_geometry(hidden_size, intermediate_size).ok()
+        }
+        _ => None,
+    }
+}
+
+fn inspect_remote_qwen4_weights(
+    config_json: &str,
+    parsed_config: &Value,
+    headers: &HashMap<String, Value>,
+    top_safetensors: u64,
+) -> RemoteMoeInspection {
+    let tensors = flatten_remote_headers(headers);
+    let mut ple_bytes = 0u64;
+    let mut gpu_raw_bytes = 0u64;
+    let mut raw_routed_bytes = 0u64;
+    for (name, entry) in &tensors {
+        if name.starts_with(qwen4::PAD_PREFIX) || name.starts_with("mtp.") {
+            continue;
+        }
+        if name.contains(".ple.ple_embedding.ngram_embedding.") {
+            ple_bytes = ple_bytes.saturating_add(entry.byte_len);
+        } else {
+            gpu_raw_bytes = gpu_raw_bytes.saturating_add(entry.byte_len);
+            if name.contains(".mlp.switch_mlp.") || name.contains(".mlp.experts.") {
+                raw_routed_bytes = raw_routed_bytes.saturating_add(entry.byte_len);
+            }
+        }
+    }
+
+    if let Ok(cfg) = qwen4::Qwen4Config::from_json_str(config_json) {
+        let num_layers = cfg.text.num_hidden_layers;
+        let num_experts = cfg.text.num_experts;
+        let top_k = cfg.text.num_experts_per_tok;
+        let h = cfg.text.hidden_size;
+        let inter = cfg.text.moe_intermediate_size;
+        let prefixes = [
+            "model.language_model.",
+            "language_model.model.",
+            "model.",
+            "language_model.",
+            "",
+        ];
+
+        let mut header_specs = Vec::with_capacity(num_layers);
+        let mut all_layers_found = num_layers > 0 && raw_routed_bytes > 0;
+        let mut mixed_intra_layer_quant = false;
+        if all_layers_found {
+            for layer_idx in 0..num_layers {
+                let mut layer_precision: Option<MoeSlotPrecision> = None;
+                let mut layout_matched = false;
+                for p in prefixes {
+                    let switch_gate =
+                        format!("{p}layers.{layer_idx}.mlp.switch_mlp.gate_proj.weight");
+                    let fused_gate_up_w =
+                        format!("{p}layers.{layer_idx}.mlp.experts.gate_up_proj.weight");
+                    let fused_gate_up = format!("{p}layers.{layer_idx}.mlp.experts.gate_up_proj");
+                    let per_exp_gate =
+                        format!("{p}layers.{layer_idx}.mlp.experts.0.gate_proj.weight");
+
+                    if let Some(gate) = tensors.get(switch_gate.as_str()) {
+                        layout_matched = true;
+                        let up_key = format!("{p}layers.{layer_idx}.mlp.switch_mlp.up_proj.weight");
+                        let down_key =
+                            format!("{p}layers.{layer_idx}.mlp.switch_mlp.down_proj.weight");
+                        let p_gate =
+                            infer_remote_proj_precision(gate, true, h, h, inter, true, false);
+                        match (tensors.get(up_key.as_str()), tensors.get(down_key.as_str())) {
+                            (Some(up), Some(down)) => {
+                                let p_up =
+                                    infer_remote_proj_precision(up, true, h, h, inter, true, false);
+                                let p_down = infer_remote_proj_precision(
+                                    down, true, inter, h, inter, true, false,
+                                );
+                                if let (Some(pg), Some(pu), Some(pd)) = (p_gate, p_up, p_down) {
+                                    if pg == pu && pg == pd {
+                                        layer_precision = Some(pg);
+                                    } else {
+                                        mixed_intra_layer_quant = true;
+                                    }
+                                } else {
+                                    mixed_intra_layer_quant = true;
+                                }
+                            }
+                            _ => {
+                                all_layers_found = false;
+                            }
+                        }
+                        break;
+                    } else if let Some(gate_up) = tensors
+                        .get(fused_gate_up_w.as_str())
+                        .or_else(|| tensors.get(fused_gate_up.as_str()))
+                    {
+                        layout_matched = true;
+                        let down_w_key =
+                            format!("{p}layers.{layer_idx}.mlp.experts.down_proj.weight");
+                        let down_key = format!("{p}layers.{layer_idx}.mlp.experts.down_proj");
+                        let p_gate_up =
+                            infer_remote_proj_precision(gate_up, true, h, h, inter, true, false);
+                        if let Some(down) = tensors
+                            .get(down_w_key.as_str())
+                            .or_else(|| tensors.get(down_key.as_str()))
+                        {
+                            let p_down = infer_remote_proj_precision(
+                                down, true, inter, h, inter, true, false,
+                            );
+                            if let (Some(pg), Some(pd)) = (p_gate_up, p_down) {
+                                if pg == pd {
+                                    layer_precision = Some(pg);
+                                } else {
+                                    mixed_intra_layer_quant = true;
+                                }
+                            } else {
+                                mixed_intra_layer_quant = true;
+                            }
+                        } else {
+                            all_layers_found = false;
+                        }
+                        break;
+                    } else if let Some(gate) = tensors.get(per_exp_gate.as_str()) {
+                        layout_matched = true;
+                        let up_key = format!("{p}layers.{layer_idx}.mlp.experts.0.up_proj.weight");
+                        let down_key =
+                            format!("{p}layers.{layer_idx}.mlp.experts.0.down_proj.weight");
+                        let p_gate =
+                            infer_remote_proj_precision(gate, true, h, h, inter, true, false);
+                        match (tensors.get(up_key.as_str()), tensors.get(down_key.as_str())) {
+                            (Some(up), Some(down)) => {
+                                let p_up =
+                                    infer_remote_proj_precision(up, true, h, h, inter, true, false);
+                                let p_down = infer_remote_proj_precision(
+                                    down, true, inter, h, inter, true, false,
+                                );
+                                if let (Some(pg), Some(pu), Some(pd)) = (p_gate, p_up, p_down) {
+                                    if pg == pu && pg == pd {
+                                        layer_precision = Some(pg);
+                                    } else {
+                                        mixed_intra_layer_quant = true;
+                                    }
+                                } else {
+                                    mixed_intra_layer_quant = true;
+                                }
+                            }
+                            _ => {
+                                all_layers_found = false;
+                            }
+                        }
+                        break;
+                    }
+                }
+                if mixed_intra_layer_quant || !layout_matched || !all_layers_found {
+                    all_layers_found = false;
+                    break;
+                }
+                let Some(bytes_per_expert) =
+                    layer_precision.and_then(|p| p.bytes_per_expert().ok())
+                else {
+                    all_layers_found = false;
+                    break;
+                };
+                header_specs.push(LayerExpertSpec {
+                    num_experts,
+                    top_k,
+                    bytes_per_expert,
+                    visit_weight: 1,
+                });
+            }
+        }
+
+        if mixed_intra_layer_quant {
+            let disk_backed = if ple_bytes > 0 && ple_bytes < top_safetensors {
+                ple_bytes
+            } else {
+                0
+            };
+            let resident = if gpu_raw_bytes > 0 {
+                gpu_raw_bytes
+            } else {
+                top_safetensors.saturating_sub(disk_backed)
+            };
+            return RemoteMoeInspection {
+                resident_weight_bytes: resident,
+                disk_backed_weight_bytes: disk_backed,
+                non_expert_weight_bytes: None,
+                routed_expert_weight_bytes: None,
+                moe_layer_specs: Vec::new(),
+                moe_shared_staging_bytes: 0,
+            };
+        }
+
+        if all_layers_found && header_specs.len() == num_layers {
+            let routed_gpu: u64 = header_specs
+                .iter()
+                .map(|s| (s.num_experts as u64).saturating_mul(s.bytes_per_expert as u64))
+                .fold(0u64, u64::saturating_add);
+            let non_expert = gpu_raw_bytes.saturating_sub(raw_routed_bytes);
+            return RemoteMoeInspection {
+                resident_weight_bytes: non_expert.saturating_add(routed_gpu),
+                disk_backed_weight_bytes: ple_bytes,
+                non_expert_weight_bytes: Some(non_expert),
+                routed_expert_weight_bytes: Some(routed_gpu),
+                moe_layer_specs: header_specs,
+                moe_shared_staging_bytes: 0,
+            };
+        }
+
+        // Partial or absent safetensors headers: keep top_safetensors - ple_bytes
+        // and analytically derive layer geometry when it fits within resident bytes.
+        let disk_backed = if ple_bytes > 0 && ple_bytes < top_safetensors {
+            ple_bytes
+        } else {
+            0
+        };
+        let resident = top_safetensors.saturating_sub(disk_backed);
+        if let Some(bytes_per_expert) = slot_precision_from_config(parsed_config, h, inter)
+            .and_then(|p| p.bytes_per_expert().ok())
+        {
+            let specs: Vec<LayerExpertSpec> = (0..num_layers)
+                .map(|_| LayerExpertSpec {
+                    num_experts,
+                    top_k,
+                    bytes_per_expert,
+                    visit_weight: 1,
+                })
+                .collect();
+            let routed_gpu: u64 = specs
+                .iter()
+                .map(|s| (s.num_experts as u64).saturating_mul(s.bytes_per_expert as u64))
+                .fold(0u64, u64::saturating_add);
+            if routed_gpu > 0 && routed_gpu < resident {
+                return RemoteMoeInspection {
+                    resident_weight_bytes: resident,
+                    disk_backed_weight_bytes: disk_backed,
+                    non_expert_weight_bytes: Some(resident.saturating_sub(routed_gpu)),
+                    routed_expert_weight_bytes: Some(routed_gpu),
+                    moe_layer_specs: specs,
+                    moe_shared_staging_bytes: 0,
+                };
+            }
+        }
+        return RemoteMoeInspection {
+            resident_weight_bytes: resident,
+            disk_backed_weight_bytes: disk_backed,
+            non_expert_weight_bytes: None,
+            routed_expert_weight_bytes: None,
+            moe_layer_specs: Vec::new(),
+            moe_shared_staging_bytes: 0,
+        };
+    }
+
+    let disk_backed = if ple_bytes > 0 && ple_bytes < top_safetensors {
+        ple_bytes
+    } else {
+        0
+    };
+    RemoteMoeInspection {
+        resident_weight_bytes: top_safetensors.saturating_sub(disk_backed),
+        disk_backed_weight_bytes: disk_backed,
+        non_expert_weight_bytes: None,
+        routed_expert_weight_bytes: None,
+        moe_layer_specs: Vec::new(),
+        moe_shared_staging_bytes: 0,
+    }
+}
+
+fn remote_minicpm5_linear2d_gpu_bytes(
+    tensors: &HashMap<&str, RemoteTensorEntry<'_>>,
+    base: &str,
+    out_features: usize,
+    in_features: usize,
+) -> Option<u64> {
+    let w = tensors.get(format!("{base}.weight").as_str())?;
+    let has_scales = tensors.contains_key(format!("{base}.scales").as_str());
+    let has_biases = tensors.contains_key(format!("{base}.biases").as_str());
+    if has_scales && has_biases {
+        // Post-normalization G64 BF16 scales + biases, mirroring `MiniCpm5 Linear2d::gpu_bytes()`.
+        let g64_sb = (out_features as u64)
+            .saturating_mul((in_features / 64) as u64)
+            .saturating_mul(2);
+        Some(w.byte_len.saturating_add(g64_sb.saturating_mul(2)))
+    } else {
+        Some(w.byte_len)
+    }
+}
+
+fn inspect_remote_minicpm5_weights(
+    parsed_config: &Value,
+    headers: &HashMap<String, Value>,
+    top_safetensors: u64,
+) -> RemoteMoeInspection {
+    let Ok(cfg) = minicpm5::MiniCpm5Config::from_json(parsed_config) else {
+        return RemoteMoeInspection {
+            resident_weight_bytes: top_safetensors,
+            disk_backed_weight_bytes: 0,
+            non_expert_weight_bytes: None,
+            routed_expert_weight_bytes: None,
+            moe_layer_specs: Vec::new(),
+            moe_shared_staging_bytes: 0,
+        };
+    };
+
+    let tensors = flatten_remote_headers(headers);
+    let prefix_opt = if tensors.contains_key("model.embed_tokens.weight") {
+        Some(("model.", ""))
+    } else if tensors.contains_key("language_model.model.embed_tokens.weight") {
+        Some(("language_model.model.", "language_model."))
+    } else {
+        None
+    };
+
+    if let Some((prefix, lm_head_prefix)) = prefix_opt {
+        let mut exact_ok = true;
+        let mut mixed_intra_layer_quant = false;
+        let mut non_expert_bytes = 0u64;
+        let mut routed_bytes = 0u64;
+        let mut layer_specs = Vec::new();
+
+        let embed = remote_minicpm5_linear2d_gpu_bytes(
+            &tensors,
+            &format!("{prefix}embed_tokens"),
+            cfg.vocab_size,
+            cfg.hidden_size,
+        );
+        let final_norm = tensors
+            .get(format!("{prefix}norm.weight").as_str())
+            .map(|t| t.byte_len);
+        let lm_head_base = format!("{lm_head_prefix}lm_head");
+        let explicit_lm_head = tensors.contains_key(format!("{lm_head_base}.weight").as_str());
+        let lm_head_bytes = if explicit_lm_head {
+            remote_minicpm5_linear2d_gpu_bytes(
+                &tensors,
+                &lm_head_base,
+                cfg.vocab_size,
+                cfg.hidden_size,
+            )
+        } else if cfg.tie_word_embeddings {
+            Some(0)
+        } else {
+            None
+        };
+
+        if let (Some(e), Some(n), Some(lm)) = (embed, final_norm, lm_head_bytes) {
+            non_expert_bytes = non_expert_bytes
+                .saturating_add(e)
+                .saturating_add(n)
+                .saturating_add(lm);
+        } else {
+            exact_ok = false;
+        }
+
+        let q_out = cfg.q_proj_out_features();
+        let kv_out = cfg.kv_proj_out_features();
+        let attn_in = cfg.num_attention_heads * cfg.head_dim;
+
+        if exact_ok {
+            for layer_idx in 0..cfg.num_hidden_layers {
+                let lp = format!("{prefix}layers.{layer_idx}");
+                let norm_in = tensors.get(format!("{lp}.input_layernorm.weight").as_str());
+                let norm_post =
+                    tensors.get(format!("{lp}.post_attention_layernorm.weight").as_str());
+                let q = remote_minicpm5_linear2d_gpu_bytes(
+                    &tensors,
+                    &format!("{lp}.self_attn.q_proj"),
+                    q_out,
+                    cfg.hidden_size,
+                );
+                let k = remote_minicpm5_linear2d_gpu_bytes(
+                    &tensors,
+                    &format!("{lp}.self_attn.k_proj"),
+                    kv_out,
+                    cfg.hidden_size,
+                );
+                let v = remote_minicpm5_linear2d_gpu_bytes(
+                    &tensors,
+                    &format!("{lp}.self_attn.v_proj"),
+                    kv_out,
+                    cfg.hidden_size,
+                );
+                let o = remote_minicpm5_linear2d_gpu_bytes(
+                    &tensors,
+                    &format!("{lp}.self_attn.o_proj"),
+                    cfg.hidden_size,
+                    attn_in,
+                );
+                let (Some(ni), Some(np), Some(qb), Some(kb), Some(vb), Some(ob)) =
+                    (norm_in, norm_post, q, k, v, o)
+                else {
+                    exact_ok = false;
+                    break;
+                };
+                non_expert_bytes = non_expert_bytes
+                    .saturating_add(ni.byte_len)
+                    .saturating_add(np.byte_len)
+                    .saturating_add(qb)
+                    .saturating_add(kb)
+                    .saturating_add(vb)
+                    .saturating_add(ob);
+
+                match cfg.layer_mlp_kind(layer_idx) {
+                    minicpm5::MiniCpm5MlpKind::Dense => {
+                        let g = remote_minicpm5_linear2d_gpu_bytes(
+                            &tensors,
+                            &format!("{lp}.mlp.gate_proj"),
+                            cfg.intermediate_size,
+                            cfg.hidden_size,
+                        );
+                        let u = remote_minicpm5_linear2d_gpu_bytes(
+                            &tensors,
+                            &format!("{lp}.mlp.up_proj"),
+                            cfg.intermediate_size,
+                            cfg.hidden_size,
+                        );
+                        let d = remote_minicpm5_linear2d_gpu_bytes(
+                            &tensors,
+                            &format!("{lp}.mlp.down_proj"),
+                            cfg.hidden_size,
+                            cfg.intermediate_size,
+                        );
+                        if let (Some(gb), Some(ub), Some(db)) = (g, u, d) {
+                            non_expert_bytes = non_expert_bytes
+                                .saturating_add(gb)
+                                .saturating_add(ub)
+                                .saturating_add(db);
+                        } else {
+                            exact_ok = false;
+                            break;
+                        }
+                    }
+                    minicpm5::MiniCpm5MlpKind::Moe => {
+                        let router = remote_minicpm5_linear2d_gpu_bytes(
+                            &tensors,
+                            &format!("{lp}.mlp.gate"),
+                            cfg.n_routed_experts,
+                            cfg.hidden_size,
+                        );
+                        let bias = tensors
+                            .get(format!("{lp}.mlp.gate.e_score_correction_bias").as_str())
+                            .map(|t| t.byte_len);
+                        if let (Some(rb), Some(bb)) = (router, bias) {
+                            non_expert_bytes =
+                                non_expert_bytes.saturating_add(rb).saturating_add(bb);
+                        } else {
+                            exact_ok = false;
+                            break;
+                        }
+
+                        if cfg.n_shared_experts > 0 {
+                            let si = cfg.shared_intermediate_size();
+                            let sg = remote_minicpm5_linear2d_gpu_bytes(
+                                &tensors,
+                                &format!("{lp}.mlp.shared_experts.gate_proj"),
+                                si,
+                                cfg.hidden_size,
+                            );
+                            let su = remote_minicpm5_linear2d_gpu_bytes(
+                                &tensors,
+                                &format!("{lp}.mlp.shared_experts.up_proj"),
+                                si,
+                                cfg.hidden_size,
+                            );
+                            let sd = remote_minicpm5_linear2d_gpu_bytes(
+                                &tensors,
+                                &format!("{lp}.mlp.shared_experts.down_proj"),
+                                cfg.hidden_size,
+                                si,
+                            );
+                            if let (Some(gb), Some(ub), Some(db)) = (sg, su, sd) {
+                                non_expert_bytes = non_expert_bytes
+                                    .saturating_add(gb)
+                                    .saturating_add(ub)
+                                    .saturating_add(db);
+                            } else {
+                                exact_ok = false;
+                                break;
+                            }
+                        }
+
+                        let stacked_gate_w = format!("{lp}.mlp.switch_mlp.gate_proj.weight");
+                        let stacked_gate_s = format!("{lp}.mlp.switch_mlp.gate_proj.scales");
+                        let stacked_up_w = format!("{lp}.mlp.switch_mlp.up_proj.weight");
+                        let stacked_up_s = format!("{lp}.mlp.switch_mlp.up_proj.scales");
+                        let stacked_down_w = format!("{lp}.mlp.switch_mlp.down_proj.weight");
+                        let stacked_down_s = format!("{lp}.mlp.switch_mlp.down_proj.scales");
+                        let unstacked_gate_w = format!("{lp}.mlp.experts.0.gate_proj.weight");
+                        let unstacked_up_w = format!("{lp}.mlp.experts.0.up_proj.weight");
+                        let unstacked_down_w = format!("{lp}.mlp.experts.0.down_proj.weight");
+                        let precision = if let Some(gw) = tensors.get(stacked_gate_w.as_str()) {
+                            let p_gate = infer_remote_proj_precision(
+                                gw,
+                                tensors.contains_key(stacked_gate_s.as_str()),
+                                cfg.hidden_size,
+                                cfg.hidden_size,
+                                cfg.moe_intermediate_size,
+                                false,
+                                true,
+                            );
+                            match (
+                                tensors.get(stacked_up_w.as_str()),
+                                tensors.get(stacked_down_w.as_str()),
+                            ) {
+                                (Some(uw), Some(dw)) => {
+                                    let p_up = infer_remote_proj_precision(
+                                        uw,
+                                        tensors.contains_key(stacked_up_s.as_str()),
+                                        cfg.hidden_size,
+                                        cfg.hidden_size,
+                                        cfg.moe_intermediate_size,
+                                        false,
+                                        true,
+                                    );
+                                    let p_down = infer_remote_proj_precision(
+                                        dw,
+                                        tensors.contains_key(stacked_down_s.as_str()),
+                                        cfg.moe_intermediate_size,
+                                        cfg.hidden_size,
+                                        cfg.moe_intermediate_size,
+                                        false,
+                                        true,
+                                    );
+                                    if let (Some(pg), Some(pu), Some(pd)) = (p_gate, p_up, p_down) {
+                                        if pg == pu && pg == pd {
+                                            Some(pg)
+                                        } else {
+                                            mixed_intra_layer_quant = true;
+                                            None
+                                        }
+                                    } else {
+                                        mixed_intra_layer_quant = true;
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            }
+                        } else if let Some(gw) = tensors.get(unstacked_gate_w.as_str()) {
+                            let p_gate = infer_remote_proj_precision(
+                                gw,
+                                false,
+                                cfg.hidden_size,
+                                cfg.hidden_size,
+                                cfg.moe_intermediate_size,
+                                false,
+                                true,
+                            );
+                            match (
+                                tensors.get(unstacked_up_w.as_str()),
+                                tensors.get(unstacked_down_w.as_str()),
+                            ) {
+                                (Some(uw), Some(dw)) => {
+                                    let p_up = infer_remote_proj_precision(
+                                        uw,
+                                        false,
+                                        cfg.hidden_size,
+                                        cfg.hidden_size,
+                                        cfg.moe_intermediate_size,
+                                        false,
+                                        true,
+                                    );
+                                    let p_down = infer_remote_proj_precision(
+                                        dw,
+                                        false,
+                                        cfg.moe_intermediate_size,
+                                        cfg.hidden_size,
+                                        cfg.moe_intermediate_size,
+                                        false,
+                                        true,
+                                    );
+                                    if let (Some(pg), Some(pu), Some(pd)) = (p_gate, p_up, p_down) {
+                                        if pg == pu && pg == pd {
+                                            Some(pg)
+                                        } else {
+                                            mixed_intra_layer_quant = true;
+                                            None
+                                        }
+                                    } else {
+                                        mixed_intra_layer_quant = true;
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+
+                        let Some(bytes_per_expert) =
+                            precision.and_then(|p| p.bytes_per_expert().ok())
+                        else {
+                            exact_ok = false;
+                            break;
+                        };
+                        routed_bytes = routed_bytes.saturating_add(
+                            (cfg.n_routed_experts as u64).saturating_mul(bytes_per_expert as u64),
+                        );
+                        layer_specs.push(LayerExpertSpec {
+                            num_experts: cfg.n_routed_experts,
+                            top_k: cfg.num_experts_per_tok,
+                            bytes_per_expert,
+                            visit_weight: 1,
+                        });
+                    }
+                }
+            }
+        }
+
+        if mixed_intra_layer_quant {
+            return RemoteMoeInspection {
+                resident_weight_bytes: top_safetensors,
+                disk_backed_weight_bytes: 0,
+                non_expert_weight_bytes: None,
+                routed_expert_weight_bytes: None,
+                moe_layer_specs: Vec::new(),
+                moe_shared_staging_bytes: 0,
+            };
+        }
+
+        if exact_ok && !layer_specs.is_empty() {
+            return RemoteMoeInspection {
+                resident_weight_bytes: non_expert_bytes.saturating_add(routed_bytes),
+                disk_backed_weight_bytes: 0,
+                non_expert_weight_bytes: Some(non_expert_bytes),
+                routed_expert_weight_bytes: Some(routed_bytes),
+                moe_layer_specs: layer_specs,
+                moe_shared_staging_bytes: 0,
+            };
+        }
+    }
+
+    // Analytical fallback when safetensors headers are absent or partial.
+    let moe_layer_count = (0..cfg.num_hidden_layers)
+        .filter(|&l| cfg.layer_mlp_kind(l) == minicpm5::MiniCpm5MlpKind::Moe)
+        .count();
+    if moe_layer_count > 0 {
+        if let Some(bytes_per_expert) =
+            slot_precision_from_config(parsed_config, cfg.hidden_size, cfg.moe_intermediate_size)
+                .and_then(|p| p.bytes_per_expert().ok())
+        {
+            let specs: Vec<LayerExpertSpec> = (0..moe_layer_count)
+                .map(|_| LayerExpertSpec {
+                    num_experts: cfg.n_routed_experts,
+                    top_k: cfg.num_experts_per_tok,
+                    bytes_per_expert,
+                    visit_weight: 1,
+                })
+                .collect();
+            let routed: u64 = specs
+                .iter()
+                .map(|s| (s.num_experts as u64).saturating_mul(s.bytes_per_expert as u64))
+                .fold(0u64, u64::saturating_add);
+            if routed > 0 && routed < top_safetensors {
+                return RemoteMoeInspection {
+                    resident_weight_bytes: top_safetensors,
+                    disk_backed_weight_bytes: 0,
+                    non_expert_weight_bytes: Some(top_safetensors.saturating_sub(routed)),
+                    routed_expert_weight_bytes: Some(routed),
+                    moe_layer_specs: specs,
+                    moe_shared_staging_bytes: 0,
+                };
+            }
+        }
+    }
+
+    RemoteMoeInspection {
+        resident_weight_bytes: top_safetensors,
+        disk_backed_weight_bytes: 0,
+        non_expert_weight_bytes: None,
+        routed_expert_weight_bytes: None,
+        moe_layer_specs: Vec::new(),
+        moe_shared_staging_bytes: 0,
+    }
+}
+
+fn inspect_remote_inkling2_weights(
+    config_json: &str,
+    parsed_config: &Value,
+    headers: &HashMap<String, Value>,
+    top_safetensors: u64,
+) -> RemoteMoeInspection {
+    let header_expert_bytes = sum_matching_tensor_bytes(headers, |name| {
+        name.contains(".experts.") || name.contains("switch_mlp")
+    });
+    let Ok(cfg) = inkling2::Inkling2Config::from_json(config_json) else {
+        if header_expert_bytes > 0 && header_expert_bytes < top_safetensors {
+            return RemoteMoeInspection {
+                resident_weight_bytes: top_safetensors,
+                disk_backed_weight_bytes: 0,
+                non_expert_weight_bytes: Some(top_safetensors.saturating_sub(header_expert_bytes)),
+                routed_expert_weight_bytes: Some(header_expert_bytes),
+                moe_layer_specs: Vec::new(),
+                moe_shared_staging_bytes: 0,
+            };
+        }
+        return RemoteMoeInspection {
+            resident_weight_bytes: top_safetensors,
+            disk_backed_weight_bytes: 0,
+            non_expert_weight_bytes: None,
+            routed_expert_weight_bytes: None,
+            moe_layer_specs: Vec::new(),
+            moe_shared_staging_bytes: 0,
+        };
+    };
+
+    let num_layers = cfg.text.num_hidden_layers;
+    let num_experts = cfg.text.n_routed_experts;
+    let top_k = cfg.text.num_experts_per_tok;
+    let visit_weights = cfg
+        .loop_schedule()
+        .map(|s| blocks::visit_weights_from_schedule(&s))
+        .unwrap_or_else(|_| vec![1; num_layers]);
+
+    let (routed_bytes, bytes_per_expert) = if header_expert_bytes > 0
+        && header_expert_bytes < top_safetensors
+        && num_layers > 0
+        && num_experts > 0
+    {
+        let bpe = (header_expert_bytes as usize)
+            .checked_div(num_layers.saturating_mul(num_experts))
+            .unwrap_or(0);
+        (header_expert_bytes, bpe)
+    } else if let Some(bpe) = slot_precision_from_config(
+        parsed_config,
+        cfg.text.hidden_size,
+        cfg.text.intermediate_size,
+    )
+    .and_then(|p| p.bytes_per_expert().ok())
+    {
+        let est = (num_layers as u64)
+            .saturating_mul(num_experts as u64)
+            .saturating_mul(bpe as u64);
+        if est > 0 && est < top_safetensors {
+            (est, bpe)
+        } else {
+            (0, 0)
+        }
+    } else {
+        (0, 0)
+    };
+
+    if routed_bytes > 0 && bytes_per_expert > 0 {
+        let specs = (0..num_layers)
+            .map(|l| LayerExpertSpec {
+                num_experts,
+                top_k,
+                bytes_per_expert,
+                visit_weight: visit_weights.get(l).copied().unwrap_or(1).max(1),
+            })
+            .collect();
+        RemoteMoeInspection {
+            resident_weight_bytes: top_safetensors,
+            disk_backed_weight_bytes: 0,
+            non_expert_weight_bytes: Some(top_safetensors.saturating_sub(routed_bytes)),
+            routed_expert_weight_bytes: Some(routed_bytes),
+            moe_layer_specs: specs,
+            moe_shared_staging_bytes: 0,
+        }
+    } else {
+        RemoteMoeInspection {
+            resident_weight_bytes: top_safetensors,
+            disk_backed_weight_bytes: 0,
+            non_expert_weight_bytes: None,
+            routed_expert_weight_bytes: None,
+            moe_layer_specs: Vec::new(),
+            moe_shared_staging_bytes: 0,
+        }
+    }
+}
+
+fn inspect_remote_hy4_weights(
+    config_json: &str,
+    parsed_config: &Value,
+    headers: &HashMap<String, Value>,
+    top_safetensors: u64,
+) -> RemoteMoeInspection {
+    let Ok(cfg) = hy4_flash::Hy4Config::from_json(config_json) else {
+        return RemoteMoeInspection {
+            resident_weight_bytes: top_safetensors,
+            disk_backed_weight_bytes: 0,
+            non_expert_weight_bytes: None,
+            routed_expert_weight_bytes: None,
+            moe_layer_specs: Vec::new(),
+            moe_shared_staging_bytes: 0,
+        };
+    };
+    let sparse_layers = (0..cfg.text.num_hidden_layers)
+        .filter(|&l| cfg.text.layer_mlp_kind(l) == Some(hy4_flash::Hy4MlpKind::Sparse))
+        .count();
+    let num_experts = cfg.text.n_routed_experts;
+    let top_k = cfg.text.num_experts_per_tok;
+    let header_expert_bytes = sum_matching_tensor_bytes(headers, |name| {
+        name.contains(".switch_mlp.") || name.contains(".mlp.experts.")
+    });
+
+    let (routed_bytes, bytes_per_expert) = if header_expert_bytes > 0
+        && header_expert_bytes < top_safetensors
+        && sparse_layers > 0
+        && num_experts > 0
+    {
+        let bpe = (header_expert_bytes as usize)
+            .checked_div(sparse_layers.saturating_mul(num_experts))
+            .unwrap_or(0);
+        (header_expert_bytes, bpe)
+    } else if sparse_layers > 0 {
+        let latent_dim = cfg.text.latent_expert_dim();
+        if let Some(bpe) =
+            slot_precision_from_config(parsed_config, latent_dim, cfg.text.moe_intermediate_size)
+                .and_then(|p| p.bytes_per_expert().ok())
+        {
+            let est = (sparse_layers as u64)
+                .saturating_mul(num_experts as u64)
+                .saturating_mul(bpe as u64);
+            if est > 0 && est < top_safetensors {
+                (est, bpe)
+            } else {
+                (0, 0)
+            }
+        } else {
+            (0, 0)
+        }
+    } else {
+        (0, 0)
+    };
+
+    if routed_bytes > 0 && bytes_per_expert > 0 {
+        let specs = (0..sparse_layers)
+            .map(|_| LayerExpertSpec {
+                num_experts,
+                top_k,
+                bytes_per_expert,
+                visit_weight: 1,
+            })
+            .collect();
+        RemoteMoeInspection {
+            resident_weight_bytes: top_safetensors,
+            disk_backed_weight_bytes: 0,
+            non_expert_weight_bytes: Some(top_safetensors.saturating_sub(routed_bytes)),
+            routed_expert_weight_bytes: Some(routed_bytes),
+            moe_layer_specs: specs,
+            moe_shared_staging_bytes: 0,
+        }
+    } else {
+        RemoteMoeInspection {
+            resident_weight_bytes: top_safetensors,
+            disk_backed_weight_bytes: 0,
+            non_expert_weight_bytes: None,
+            routed_expert_weight_bytes: None,
+            moe_layer_specs: Vec::new(),
+            moe_shared_staging_bytes: 0,
+        }
+    }
+}
+
+fn build_remote_clover_layer_specs(config_json: &str, expert_bytes: u64) -> Vec<LayerExpertSpec> {
+    let Ok(cfg) = clover::CloverMoeConfig::from_json_str(config_json) else {
+        return Vec::new();
+    };
+    let num_layers = cfg.num_hidden_layers;
+    let num_experts = cfg.num_experts;
+    let top_k = cfg.num_experts_per_tok;
+    let total_slots = num_layers.saturating_mul(num_experts);
+    let bpe = (expert_bytes as usize)
+        .checked_div(total_slots)
+        .unwrap_or(0);
+    if bpe == 0 {
+        return Vec::new();
+    }
+    (0..num_layers)
+        .map(|_| LayerExpertSpec {
+            num_experts,
+            top_k,
+            bytes_per_expert: bpe,
+            visit_weight: 1,
+        })
+        .collect()
 }
 
 /// Analytical fallback estimating Clover routed-expert weight bytes from
@@ -2607,6 +4690,8 @@ mod tests {
             disk_backed_label: Some("PLE (mmap)"),
             non_expert_weight_bytes: None,
             routed_expert_weight_bytes: None,
+            moe_layer_specs: Vec::new(),
+            moe_shared_staging_bytes: 0,
             bundled_speculator_bytes: 750 * MIB,
             bundled_speculator_label: Some("speculator/".to_string()),
             total_download_bytes: (resident_gib + 11) * GIB + 750 * MIB,
@@ -2637,6 +4722,8 @@ mod tests {
             disk_backed_label: None,
             non_expert_weight_bytes: None,
             routed_expert_weight_bytes: None,
+            moe_layer_specs: Vec::new(),
+            moe_shared_staging_bytes: 0,
             bundled_speculator_bytes: 0,
             bundled_speculator_label: None,
             total_download_bytes: 15 * GIB,
@@ -3405,15 +5492,29 @@ mod tests {
         assert_eq!(profile.routed_expert_weight_bytes, Some(18 * GIB));
         assert_eq!(profile.non_expert_weight_bytes, Some(4 * GIB));
 
-        // (a) 64 GiB M5 Max + Q4G64 fits resident with GDN + self-spec staging budgeted.
+        // (a) 64 GiB M5 Max + Q4G64 under default Auto opens in demand-paged lazy
+        // Identity-Slot Mode with full 18 GiB routed capacity (promoting in-place
+        // to FullResident once populated), while ForceResident opts out cleanly.
         let host_64g = mock_host(64, true);
         let plan_64g = plan_runtime(&host_64g, &profile, &PlannerConstraints::default());
-        assert!(!plan_64g.expert_streaming_expected);
+        assert!(plan_64g.expert_streaming_expected);
+        assert!(plan_64g.expert_identity_full_capacity);
+        assert_eq!(plan_64g.expert_pool_budget_bytes, Some(18 * GIB));
         assert!(plan_64g.fits_safe_budget);
         assert!(plan_64g
             .rationale
             .iter()
             .any(|line| line.contains("self-speculative staging")));
+        let plan_64g_force = plan_runtime(
+            &host_64g,
+            &profile,
+            &PlannerConstraints {
+                expert_residency: ExpertResidencyPolicy::ForceResident,
+                ..PlannerConstraints::default()
+            },
+        );
+        assert!(!plan_64g_force.expert_streaming_expected);
+        assert_eq!(plan_64g_force.expert_pool_budget_bytes, None);
 
         // (c) `--no-speculative` removes the 61.2 MiB/lane staging overhead cleanly.
         let plan_fixed_spec = plan_runtime(
@@ -3833,5 +5934,2027 @@ mod tests {
             "36 GB Mac with --no-speculative should fit within safe UMA budget"
         );
         assert!(plan_36g_no_spec.warning.is_none());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_moe_profile(
+        arch: ModelArchitecture,
+        kind: ModelKind,
+        non_expert_bytes: u64,
+        num_moe_layers: usize,
+        num_experts: usize,
+        top_k: usize,
+        bytes_per_expert: usize,
+        visit_weights: Option<Vec<usize>>,
+        shared_staging_bytes: u64,
+        full_attention_layers: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        gdn_layers: usize,
+        gdn_state_per_layer: u64,
+        bundled_speculator_bytes: u64,
+        joint_head_weight_bytes: u64,
+        disk_backed_weight_bytes: u64,
+    ) -> ModelProfile {
+        let specs: Vec<LayerExpertSpec> = (0..num_moe_layers)
+            .map(|l| LayerExpertSpec {
+                num_experts,
+                top_k,
+                bytes_per_expert,
+                visit_weight: visit_weights
+                    .as_ref()
+                    .and_then(|w| w.get(l).copied())
+                    .unwrap_or(1),
+            })
+            .collect();
+        let routed: u64 = specs
+            .iter()
+            .map(|s| (s.num_experts as u64).saturating_mul(s.bytes_per_expert as u64))
+            .sum();
+        let non_expert_with_head = non_expert_bytes.saturating_add(joint_head_weight_bytes);
+        ModelProfile {
+            source_label: format!("mock:{}", arch.as_str()),
+            is_remote: false,
+            kind,
+            architecture: arch,
+            quant_label: "Q4G64".to_string(),
+            max_position_embeddings: 262_144,
+            full_attention_layers,
+            kv_heads,
+            head_dim,
+            fixed_kv_bytes_per_token: if arch == ModelArchitecture::Hy4Flash {
+                Some(20 * 1728)
+            } else {
+                None
+            },
+            gdn_layers,
+            gdn_state_bytes_per_layer_bf16: gdn_state_per_layer,
+            gdn_state_bytes_per_layer_int8: gdn_state_per_layer,
+            self_spec_staging_bytes_per_lane: if arch == ModelArchitecture::CloverMoe {
+                64_153_600
+            } else {
+                0
+            },
+            resident_weight_bytes: non_expert_with_head.saturating_add(routed),
+            joint_head_weight_bytes,
+            disk_backed_weight_bytes,
+            disk_backed_label: if disk_backed_weight_bytes > 0 {
+                Some("PLE (mmap)")
+            } else {
+                None
+            },
+            non_expert_weight_bytes: Some(non_expert_with_head),
+            routed_expert_weight_bytes: Some(routed),
+            moe_layer_specs: specs,
+            moe_shared_staging_bytes: shared_staging_bytes,
+            bundled_speculator_bytes: if kind == ModelKind::Decision {
+                0
+            } else {
+                bundled_speculator_bytes
+            },
+            bundled_speculator_label: (bundled_speculator_bytes > 0 && kind != ModelKind::Decision)
+                .then(|| "speculator/".to_string()),
+            total_download_bytes: non_expert_with_head
+                .saturating_add(routed)
+                .saturating_add(disk_backed_weight_bytes)
+                .saturating_add(bundled_speculator_bytes),
+            asr_per_chunk_workspace_bytes: 0,
+            asr_per_stream_decoder_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn context_first_default_lazy_two_phase_solver_across_hosts_and_all_five_moe_architectures() {
+        // 1. All 5 MoE architectures support expert streaming; non-MoE architectures do not.
+        for moe_arch in [
+            ModelArchitecture::Inkling2Loop,
+            ModelArchitecture::Hy4Flash,
+            ModelArchitecture::CloverMoe,
+            ModelArchitecture::Qwen4Moe,
+            ModelArchitecture::MiniCpm5Moe,
+        ] {
+            assert!(
+                moe_arch.supports_expert_streaming(),
+                "{} must support expert streaming",
+                moe_arch.as_str()
+            );
+        }
+        for dense_arch in [
+            ModelArchitecture::Qwen35,
+            ModelArchitecture::CohereAsrV2,
+            ModelArchitecture::MuseGlimmer,
+        ] {
+            assert!(
+                !dense_arch.supports_expert_streaming(),
+                "{} must not support expert streaming",
+                dense_arch.as_str()
+            );
+        }
+
+        // Canonical Q4G64 expert sizes:
+        // Qwen4-35B-A3B: 40L x 256E, k=8, H=2048, I=512 -> b_l = 1,769,472 B (~16.88 GiB total).
+        let qwen4_bpe = MoeSlotPrecision::from_affine_geometry(4, 2048, 512)
+            .unwrap()
+            .bytes_per_expert()
+            .unwrap();
+        let qwen4_gen = make_moe_profile(
+            ModelArchitecture::Qwen4Moe,
+            ModelKind::Generation,
+            3584 * MIB,
+            40,
+            256,
+            8,
+            qwen4_bpe,
+            None,
+            0,
+            10,
+            2,
+            256,
+            30,
+            13 * MIB,
+            750 * MIB,
+            0,
+            11 * GIB,
+        );
+        let clef2_dec = make_moe_profile(
+            ModelArchitecture::Qwen4Moe,
+            ModelKind::Decision,
+            3584 * MIB,
+            40,
+            256,
+            8,
+            qwen4_bpe,
+            None,
+            0,
+            10,
+            2,
+            256,
+            30,
+            13 * MIB,
+            0,
+            218 * MIB,
+            11 * GIB,
+        );
+        // MiniCPM5-15B-A2.5B: 27 MoE layers x 160E, k=16, H=2048, I=512 (~7.12 GiB routed).
+        let minicpm5_bpe = MoeSlotPrecision::from_affine_geometry(4, 2048, 512)
+            .unwrap()
+            .bytes_per_expert()
+            .unwrap();
+        let minicpm5 = make_moe_profile(
+            ModelArchitecture::MiniCpm5Moe,
+            ModelKind::Generation,
+            1536 * MIB,
+            27,
+            160,
+            16,
+            minicpm5_bpe,
+            None,
+            0,
+            28,
+            2,
+            128,
+            0,
+            0,
+            0,
+            0,
+            0,
+        );
+        // Clover-35B-A3B: 40L x 256E, k=8, H=2048, I=512 (~16.88 GiB routed).
+        let clover = make_moe_profile(
+            ModelArchitecture::CloverMoe,
+            ModelKind::Generation,
+            3800 * MIB,
+            40,
+            256,
+            8,
+            qwen4_bpe,
+            None,
+            0,
+            10,
+            2,
+            256,
+            30,
+            2_195_456,
+            0,
+            0,
+            0,
+        );
+        // Inkling-2-Mini: 24L x 128E, k=8, H=2304, I=1152 (~13.7 GiB routed, looped core).
+        let inkling_bpe = MoeSlotPrecision::from_affine_geometry(4, 2304, 1152)
+            .unwrap()
+            .bytes_per_expert()
+            .unwrap();
+        let inkling_visits: Vec<usize> = (0..24)
+            .map(|l| if (6..18).contains(&l) { 3 } else { 1 })
+            .collect();
+        let inkling2 = make_moe_profile(
+            ModelArchitecture::Inkling2Loop,
+            ModelKind::Generation,
+            2 * GIB,
+            24,
+            128,
+            8,
+            inkling_bpe,
+            Some(inkling_visits),
+            0,
+            8,
+            8,
+            128,
+            40,
+            4 * MIB,
+            750 * MIB,
+            0,
+            0,
+        );
+        // Hy4-Flash: 60 sparse layers x 512E, k=16, latent=1024, I=1536 (~77.5 GiB routed).
+        let hy4_bpe = MoeSlotPrecision::from_affine_geometry(4, 1024, 1536)
+            .unwrap()
+            .bytes_per_expert()
+            .unwrap();
+        let hy4 = make_moe_profile(
+            ModelArchitecture::Hy4Flash,
+            ModelKind::Generation,
+            8 * GIB,
+            60,
+            512,
+            16,
+            hy4_bpe,
+            None,
+            0,
+            20,
+            1,
+            432,
+            40,
+            16 * MIB,
+            1500 * MIB,
+            0,
+            118 * GIB,
+        );
+
+        let hosts = [
+            mock_host(16, false),
+            mock_host(24, false),
+            mock_host(32, false),
+            mock_host(64, true),
+            mock_host(192, true),
+        ];
+
+        // 2. Qwen4-35B-A3B across 16 / 24 / 32 / 64 / 192 GiB:
+        //    - 16 GiB: B_moe_sustain (~6.72 GiB) + trunk (~4.25 GiB) > B_safe (9.5 GiB),
+        //      so Phase 1 steps down linearly toward B_moe_min (~0.53 GiB) and STILL fits
+        //      a viable multi-turn context (`>= 32K`) within safe UMA!
+        let p_qwen4_16 = plan_runtime(&hosts[0], &qwen4_gen, &PlannerConstraints::default());
+        assert!(p_qwen4_16.expert_streaming_expected);
+        assert!(p_qwen4_16.fits_safe_budget);
+        assert!(
+            p_qwen4_16.context >= VIABLE_MULTITURN_CONTEXT,
+            "16 GiB Qwen4 must step down toward B_moe_min and achieve >= 32K context, got {}",
+            p_qwen4_16.context
+        );
+        assert!(
+            p_qwen4_16.expert_pool_budget_bytes.unwrap()
+                < qwen4_gen.routed_expert_weight_bytes.unwrap()
+        );
+        assert!(!p_qwen4_16.expert_identity_full_capacity);
+
+        //    - 24 GiB & 32 GiB: Wave-first joint solver fits >= 32K viable context while
+        //      maximizing expert-pool wave efficiency (minimizing W_prefill, trading concurrency
+        //      and precision before fragmenting compute into extra waves).
+        let p_qwen4_24 = plan_runtime(&hosts[1], &qwen4_gen, &PlannerConstraints::default());
+        let p_qwen4_32 = plan_runtime(&hosts[2], &qwen4_gen, &PlannerConstraints::default());
+        assert!(p_qwen4_24.fits_safe_budget && p_qwen4_24.expert_streaming_expected);
+        assert!(p_qwen4_32.fits_safe_budget && p_qwen4_32.expert_streaming_expected);
+        assert!(
+            p_qwen4_24.context >= VIABLE_MULTITURN_CONTEXT,
+            "24 GiB Qwen4 must keep >= 32K viable context while minimizing waves, got {}",
+            p_qwen4_24.context
+        );
+        assert!(
+            p_qwen4_32.context >= VIABLE_MULTITURN_CONTEXT,
+            "32 GiB Qwen4 must keep >= 32K viable context while minimizing waves, got {}",
+            p_qwen4_32.context
+        );
+        assert!(
+            p_qwen4_32.context >= p_qwen4_24.context,
+            "32 GiB Qwen4 must achieve >= context of 24 GiB at equal or fewer waves (24G={} vs 32G={})",
+            p_qwen4_24.context,
+            p_qwen4_32.context
+        );
+        let qwen4_bounds = MoeGeometryBounds::from_model(&qwen4_gen).expect("qwen4 bounds");
+        let w24 = qwen4_bounds.estimate_prefill_waves(p_qwen4_24.expert_pool_budget_bytes.unwrap());
+        let w32 = qwen4_bounds.estimate_prefill_waves(p_qwen4_32.expert_pool_budget_bytes.unwrap());
+        assert!(
+            w32 <= w24,
+            "32 GiB Qwen4 waves ({w32}) must be <= 24 GiB Qwen4 waves ({w24})"
+        );
+
+        //    - Explicit `--context 131072` on 24 GiB jointly optimizes `(waves, precision,
+        //      concurrency)` against `B_trunk + B_moe_min`, stepping concurrency down so the
+        //      expert pool is strictly larger (fewer waves) than pinning `--concurrency 8`.
+        let p_qwen4_24_explicit = plan_runtime(
+            &hosts[1],
+            &qwen4_gen,
+            &PlannerConstraints {
+                context: Some(131_072),
+                ..PlannerConstraints::default()
+            },
+        );
+        let p_qwen4_24_explicit_c8 = plan_runtime(
+            &hosts[1],
+            &qwen4_gen,
+            &PlannerConstraints {
+                context: Some(131_072),
+                concurrency: Some(8),
+                ..PlannerConstraints::default()
+            },
+        );
+        assert_eq!(p_qwen4_24_explicit.context, 131_072);
+        assert!(p_qwen4_24_explicit.fits_safe_budget);
+        assert!(p_qwen4_24_explicit.expert_streaming_expected);
+        assert!(
+            p_qwen4_24_explicit.expert_pool_budget_bytes.unwrap()
+                >= p_qwen4_24_explicit_c8.expert_pool_budget_bytes.unwrap(),
+            "auto concurrency must yield >= expert pool bytes vs pinned c=8 at explicit 128K"
+        );
+
+        //    - 48 GiB & 64 GiB single-model `serve`: wave-first joint solver steps concurrency
+        //      as needed to unlock full Identity-Slot capacity (`W_prefill = 1`, 16.88 GiB)
+        //      alongside full 256K BF16 KV!
+        let host_48 = mock_host(48, true);
+        let p_qwen4_48 = plan_runtime(&host_48, &qwen4_gen, &PlannerConstraints::default());
+        assert!(p_qwen4_48.fits_safe_budget);
+        assert!(
+            p_qwen4_48.context >= 131_072,
+            "48 GiB Qwen4 must reach >= 128K context alongside W=1 Identity-Slot, got {}",
+            p_qwen4_48.context
+        );
+        assert!(
+            p_qwen4_48.expert_identity_full_capacity,
+            "48 GiB Qwen4 must jointly trade concurrency/kv to reach W=1 Identity-Slot full residency"
+        );
+
+        let p_qwen4_64 = plan_runtime(&hosts[3], &qwen4_gen, &PlannerConstraints::default());
+        assert!(p_qwen4_64.fits_safe_budget);
+        assert_eq!(p_qwen4_64.context, DEFAULT_TARGET_CONTEXT);
+        assert_eq!(p_qwen4_64.kv_format, KvFormat::Bf16);
+        assert!(p_qwen4_64.concurrency >= 1);
+        assert!(p_qwen4_64.expert_streaming_expected);
+        assert!(
+            p_qwen4_64.expert_identity_full_capacity,
+            "64 GiB Qwen4 must jointly optimize concurrency to unlock W=1 Identity-Slot full residency"
+        );
+        assert_eq!(
+            p_qwen4_64.expert_pool_budget_bytes,
+            qwen4_gen.routed_expert_weight_bytes
+        );
+
+        let p_qwen4_64_gen = plan_runtime(
+            &hosts[3],
+            &qwen4_gen,
+            &PlannerConstraints {
+                mode: PlannerMode::Generate,
+                prefix_cache_enabled: false,
+                ..PlannerConstraints::default()
+            },
+        );
+        assert!(p_qwen4_64_gen.fits_safe_budget);
+        assert_eq!(p_qwen4_64_gen.context, DEFAULT_TARGET_CONTEXT);
+        assert!(p_qwen4_64_gen.expert_identity_full_capacity);
+        assert_eq!(
+            p_qwen4_64_gen.expert_pool_budget_bytes,
+            qwen4_gen.routed_expert_weight_bytes
+        );
+
+        let p_qwen4_192 = plan_runtime(&hosts[4], &qwen4_gen, &PlannerConstraints::default());
+        assert!(p_qwen4_192.fits_safe_budget && p_qwen4_192.expert_identity_full_capacity);
+        assert_eq!(p_qwen4_192.context, DEFAULT_TARGET_CONTEXT);
+        assert_eq!(
+            p_qwen4_192.expert_pool_budget_bytes,
+            qwen4_gen.routed_expert_weight_bytes
+        );
+
+        // 3. Clef-2 (`ModelKind::Decision` on Qwen4Moe): W_step = 1 -> B_moe_sustain = B_moe_min (~0.53 GiB),
+        //    target context = 64K, BF16 + Auto activations on Apple10, full Identity-Slot on 64 GiB!
+        //    On 16 GiB, wave-first joint solver keeps >= 32K viable context while minimizing waves.
+        let p_clef_16 = plan_runtime(&hosts[0], &clef2_dec, &PlannerConstraints::default());
+        assert!(p_clef_16.fits_safe_budget);
+        assert!(p_clef_16.context >= VIABLE_MULTITURN_CONTEXT);
+        assert!(p_clef_16.expert_streaming_expected);
+
+        let p_clef_64 = plan_runtime(&hosts[3], &clef2_dec, &PlannerConstraints::default());
+        assert!(p_clef_64.fits_safe_budget);
+        assert_eq!(p_clef_64.context, DEFAULT_DECISION_TARGET_CONTEXT);
+        assert_eq!(p_clef_64.kv_format, KvFormat::Bf16);
+        assert_eq!(p_clef_64.activation_format, ActivationFormat::Auto);
+        assert!(p_clef_64.expert_identity_full_capacity);
+        assert_eq!(
+            p_clef_64.expert_pool_budget_bytes,
+            clef2_dec.routed_expert_weight_bytes
+        );
+
+        // 4. MiniCPM5, Clover, Inkling2 on 16/24/32/64 GiB & Hy4-Flash on 64/192 GiB:
+        let p_mini_16 = plan_runtime(&hosts[0], &minicpm5, &PlannerConstraints::default());
+        let p_mini_64 = plan_runtime(&hosts[3], &minicpm5, &PlannerConstraints::default());
+        assert!(p_mini_16.fits_safe_budget && p_mini_16.expert_streaming_expected);
+        assert!(p_mini_64.fits_safe_budget && p_mini_64.expert_identity_full_capacity);
+
+        let p_clover_24 = plan_runtime(&hosts[1], &clover, &PlannerConstraints::default());
+        let p_clover_64 = plan_runtime(&hosts[3], &clover, &PlannerConstraints::default());
+        assert!(p_clover_24.fits_safe_budget && p_clover_24.expert_streaming_expected);
+        assert!(p_clover_64.fits_safe_budget && p_clover_64.expert_identity_full_capacity);
+
+        let p_ink_16 = plan_runtime(&hosts[0], &inkling2, &PlannerConstraints::default());
+        let p_ink_64 = plan_runtime(&hosts[3], &inkling2, &PlannerConstraints::default());
+        let p_ink_64_gen = plan_runtime(
+            &hosts[3],
+            &inkling2,
+            &PlannerConstraints {
+                mode: PlannerMode::Generate,
+                prefix_cache_enabled: false,
+                ..PlannerConstraints::default()
+            },
+        );
+        let p_ink_192 = plan_runtime(&hosts[4], &inkling2, &PlannerConstraints::default());
+        assert!(p_ink_16.fits_safe_budget && p_ink_16.expert_streaming_expected);
+        assert!(p_ink_64.fits_safe_budget && p_ink_64.expert_streaming_expected);
+        assert!(p_ink_64_gen.fits_safe_budget && p_ink_64_gen.expert_identity_full_capacity);
+        assert!(p_ink_192.fits_safe_budget && p_ink_192.expert_identity_full_capacity);
+
+        let p_hy4_64 = plan_runtime(&hosts[3], &hy4, &PlannerConstraints::default());
+        let p_hy4_192 = plan_runtime(&hosts[4], &hy4, &PlannerConstraints::default());
+        let p_hy4_192_gen = plan_runtime(
+            &hosts[4],
+            &hy4,
+            &PlannerConstraints {
+                mode: PlannerMode::Generate,
+                prefix_cache_enabled: false,
+                ..PlannerConstraints::default()
+            },
+        );
+        assert!(p_hy4_64.fits_safe_budget && p_hy4_64.expert_streaming_expected);
+        assert!(!p_hy4_64.expert_identity_full_capacity);
+        assert!(p_hy4_192.fits_safe_budget && p_hy4_192.expert_streaming_expected);
+        assert!(p_hy4_192.expert_pool_budget_bytes.unwrap() >= 70 * GIB);
+        assert!(p_hy4_192_gen.fits_safe_budget && p_hy4_192_gen.expert_identity_full_capacity);
+
+        // 5. Dense (non-MoE) 30B model retains full 256K context under Auto planning.
+        let mut dense_30b = qwen4_gen.clone();
+        dense_30b.architecture = ModelArchitecture::Qwen35;
+        dense_30b.resident_weight_bytes = 18 * GIB;
+        dense_30b.routed_expert_weight_bytes = None;
+        dense_30b.non_expert_weight_bytes = None;
+        dense_30b.moe_layer_specs.clear();
+        let p_dense = plan_runtime(
+            &hosts[3],
+            &dense_30b,
+            &PlannerConstraints {
+                kv_format: Some(KvFormat::Int8),
+                concurrency: Some(4),
+                ..PlannerConstraints::default()
+            },
+        );
+        assert_eq!(
+            p_dense.context, DEFAULT_TARGET_CONTEXT,
+            "dense 30B model must keep full 256K context"
+        );
+
+        // 6. ForceResident (--no-expert-streaming) & CappedBytes (GENIE_EXPERT_CACHE_BYTES):
+        let p_force_64 = plan_runtime(
+            &hosts[3],
+            &qwen4_gen,
+            &PlannerConstraints {
+                expert_residency: ExpertResidencyPolicy::ForceResident,
+                ..PlannerConstraints::default()
+            },
+        );
+        assert!(!p_force_64.expert_streaming_expected);
+        assert_eq!(p_force_64.expert_pool_budget_bytes, None);
+        assert_eq!(p_force_64.auto_expert_pool_cap_bytes, None);
+
+        let p_cap_64 = plan_runtime(
+            &hosts[3],
+            &qwen4_gen,
+            &PlannerConstraints {
+                expert_residency: ExpertResidencyPolicy::CappedBytes(4 * GIB as usize),
+                ..PlannerConstraints::default()
+            },
+        );
+        assert!(p_cap_64.expert_streaming_expected);
+        assert_eq!(p_cap_64.expert_pool_budget_bytes, Some(4 * GIB));
+        assert_eq!(p_cap_64.auto_expert_pool_cap_bytes, None);
+
+        // 7. Empirical ExpertHotsetProfile v2 mass-knee override: concentrated hotset
+        //    (99% mass in top 16 experts) produces a strictly smaller B_moe_sustain than
+        //    uniform coupon-collector (102 experts) and allows higher context on tight UMA!
+        let concentrated_layers: Vec<blocks::LayerHotset> = (0..40)
+            .map(|l| {
+                let mut mass = vec![0.0f32; 256];
+                for m in mass.iter_mut().take(16) {
+                    *m = 8.0 / 16.0;
+                }
+                blocks::LayerHotset {
+                    layer: l,
+                    hot_experts: (0..16).collect(),
+                    sorted_mass: mass,
+                }
+            })
+            .collect();
+        let hotset_v2 = blocks::ExpertHotsetProfile {
+            version: blocks::EXPERT_HOTSET_VERSION,
+            weights_digest: "mock-digest".to_string(),
+            num_layers: 40,
+            num_experts: 256,
+            layers: concentrated_layers,
+        };
+        let bounds = MoeGeometryBounds::from_model(&qwen4_gen).unwrap();
+        let coupon_sustain =
+            bounds.sustain_bytes(&qwen4_gen, 750 * MIB, &PlannerConstraints::default(), 1);
+        let knee_constraints = PlannerConstraints {
+            hotset_profile: Some(hotset_v2),
+            hotset_knee_bandwidths: Some((546.0e9, 6.0e9)),
+            ..PlannerConstraints::default()
+        };
+        let knee_sustain = bounds.sustain_bytes(&qwen4_gen, 750 * MIB, &knee_constraints, 1);
+        assert!(
+            knee_sustain < coupon_sustain,
+            "concentrated v2 hotset knee ({knee_sustain}) must be strictly smaller than uniform coupon-collector ({coupon_sustain})"
+        );
+    }
+
+    fn write_safetensors_file(
+        path: &Path,
+        specs: &[(&str, &str, Vec<usize>, usize)],
+    ) -> (u64, Value) {
+        let mut header_map = serde_json::Map::new();
+        let mut offset = 0usize;
+        for (name, dtype, shape, byte_len) in specs {
+            header_map.insert(
+                (*name).to_string(),
+                json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [offset, offset + byte_len],
+                }),
+            );
+            offset += byte_len;
+        }
+        let header_val = Value::Object(header_map);
+        let header_bytes = serde_json::to_vec(&header_val).expect("serialize safetensors header");
+        let mut file_bytes = Vec::with_capacity(8 + header_bytes.len() + offset);
+        file_bytes.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        file_bytes.extend_from_slice(&header_bytes);
+        file_bytes.resize(8 + header_bytes.len() + offset, 0u8);
+        std::fs::write(path, &file_bytes).expect("write safetensors");
+        (file_bytes.len() as u64, header_val)
+    }
+
+    #[test]
+    fn local_vs_remote_zero_byte_delta_for_qwen4_g64_g128_f32_clef2_and_minicpm5() {
+        let base = std::env::temp_dir().join(format!(
+            "genie-planner-parity-zero-delta-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // --- Case 1: Qwen4Moe Q4G64 & Q4G128 (F32 scales/biases) & Clef-2 (+joint_head, -ple_disk) ---
+        for (tag, group_size, scale_dtype, scale_elem_bytes, with_clef) in [
+            ("qwen4-q4g64", 64usize, "BF16", 2usize, false),
+            ("qwen4-q4g128-f32", 128usize, "F32", 4usize, false),
+            ("clef2-q4g128-f32", 128usize, "F32", 4usize, true),
+        ] {
+            let dir = base.join(tag);
+            std::fs::create_dir_all(&dir).unwrap();
+            let h = 256usize;
+            let inter = 128usize;
+            let e = 8usize;
+            let top_k = 2usize;
+            let cfg_json = json!({
+                "model_type": "qwen4_moe",
+                "quantization": { "bits": 4, "group_size": group_size },
+                "text_config": {
+                    "model_type": "qwen4_moe",
+                    "hidden_size": h,
+                    "intermediate_size": inter,
+                    "num_hidden_layers": 2,
+                    "num_attention_heads": 4,
+                    "num_key_value_heads": 2,
+                    "head_dim": 256,
+                    "vocab_size": 128,
+                    "max_position_embeddings": 65536,
+                    "rms_norm_eps": 1e-6,
+                    "layer_types": ["linear_attention", "qwen_sparse_attention"],
+                    "linear_num_key_heads": 4,
+                    "linear_num_value_heads": 4,
+                    "linear_key_head_dim": 64,
+                    "linear_value_head_dim": 64,
+                    "linear_conv_kernel_dim": 4,
+                    "num_experts": e,
+                    "num_experts_per_tok": top_k,
+                    "moe_intermediate_size": inter,
+                    "shared_expert_intermediate_size": inter
+                }
+            })
+            .to_string();
+            std::fs::write(dir.join("config.json"), &cfg_json).unwrap();
+
+            let packed_h = h / 8; // Q4: 8 values per u32
+            let packed_inter = inter / 8;
+            let groups_h = h / group_size;
+            let groups_inter = inter / group_size;
+
+            let mut tensor_specs: Vec<(String, &'static str, Vec<usize>, usize)> = vec![
+                (
+                    "model.embed_tokens.weight".into(),
+                    "BF16",
+                    vec![128, h],
+                    128 * h * 2,
+                ),
+                (
+                    "model.layers.0.ple.ple_embedding.ngram_embedding.0.weight".into(),
+                    "BF16",
+                    vec![64, h],
+                    64 * h * 2,
+                ),
+            ];
+            for l in 0..2 {
+                tensor_specs.push((
+                    format!("model.layers.{l}.mlp.switch_mlp.gate_proj.weight"),
+                    "U32",
+                    vec![e, inter, packed_h],
+                    e * inter * packed_h * 4,
+                ));
+                tensor_specs.push((
+                    format!("model.layers.{l}.mlp.switch_mlp.gate_proj.scales"),
+                    scale_dtype,
+                    vec![e, inter, groups_h],
+                    e * inter * groups_h * scale_elem_bytes,
+                ));
+                tensor_specs.push((
+                    format!("model.layers.{l}.mlp.switch_mlp.gate_proj.biases"),
+                    scale_dtype,
+                    vec![e, inter, groups_h],
+                    e * inter * groups_h * scale_elem_bytes,
+                ));
+                tensor_specs.push((
+                    format!("model.layers.{l}.mlp.switch_mlp.up_proj.weight"),
+                    "U32",
+                    vec![e, inter, packed_h],
+                    e * inter * packed_h * 4,
+                ));
+                tensor_specs.push((
+                    format!("model.layers.{l}.mlp.switch_mlp.up_proj.scales"),
+                    scale_dtype,
+                    vec![e, inter, groups_h],
+                    e * inter * groups_h * scale_elem_bytes,
+                ));
+                tensor_specs.push((
+                    format!("model.layers.{l}.mlp.switch_mlp.up_proj.biases"),
+                    scale_dtype,
+                    vec![e, inter, groups_h],
+                    e * inter * groups_h * scale_elem_bytes,
+                ));
+                tensor_specs.push((
+                    format!("model.layers.{l}.mlp.switch_mlp.down_proj.weight"),
+                    "U32",
+                    vec![e, h, packed_inter],
+                    e * h * packed_inter * 4,
+                ));
+                tensor_specs.push((
+                    format!("model.layers.{l}.mlp.switch_mlp.down_proj.scales"),
+                    scale_dtype,
+                    vec![e, h, groups_inter],
+                    e * h * groups_inter * scale_elem_bytes,
+                ));
+                tensor_specs.push((
+                    format!("model.layers.{l}.mlp.switch_mlp.down_proj.biases"),
+                    scale_dtype,
+                    vec![e, h, groups_inter],
+                    e * h * groups_inter * scale_elem_bytes,
+                ));
+            }
+            let spec_refs: Vec<(&str, &str, Vec<usize>, usize)> = tensor_specs
+                .iter()
+                .map(|(n, d, s, b)| (n.as_str(), *d, s.clone(), *b))
+                .collect();
+            let (file_len, header_val) =
+                write_safetensors_file(&dir.join("model.safetensors"), &spec_refs);
+
+            let mut remote_files = vec![RemoteRepoFile {
+                path: "model.safetensors".to_string(),
+                size_bytes: file_len,
+            }];
+            let mut expected_joint_bytes = 0u64;
+            if with_clef {
+                let head_cfg = joint_schema::JointHeadConfig {
+                    hidden_size: h,
+                    width: 64,
+                    routing_layers: 2,
+                    layers: 2,
+                    heads: 4,
+                    feedforward: 128,
+                };
+                std::fs::write(
+                    dir.join(JOINT_HEAD_CONFIG_FILE),
+                    serde_json::to_string_pretty(&head_cfg).unwrap(),
+                )
+                .unwrap();
+                let expected = head_cfg.expected_tensors();
+                let joint_specs: Vec<(&str, &str, Vec<usize>, usize)> = expected
+                    .iter()
+                    .map(|(name, shape)| {
+                        let count: usize = shape.iter().product::<usize>().max(1);
+                        (name.as_str(), "BF16", shape.clone(), count * 2)
+                    })
+                    .collect();
+                let (joint_file_len, _) =
+                    write_safetensors_file(&dir.join(JOINT_HEAD_WEIGHTS_FILE), &joint_specs);
+                expected_joint_bytes = joint_file_len;
+                remote_files.push(RemoteRepoFile {
+                    path: JOINT_HEAD_CONFIG_FILE.to_string(),
+                    size_bytes: 128,
+                });
+                remote_files.push(RemoteRepoFile {
+                    path: JOINT_HEAD_WEIGHTS_FILE.to_string(),
+                    size_bytes: joint_file_len,
+                });
+            }
+
+            let mut headers = HashMap::new();
+            headers.insert("model.safetensors".to_string(), header_val);
+            let meta = RemoteModelMetadata {
+                spec: hub::parse_hf_repo_spec(&format!("test/{tag}")).unwrap(),
+                config_json: cfg_json,
+                index_json: None,
+                files: remote_files,
+                safetensors_headers: headers,
+            };
+
+            let local = ModelProfile::from_local_dir(&dir).expect("local qwen4 profile");
+            let remote = ModelProfile::from_remote_metadata(&meta).expect("remote qwen4 profile");
+
+            let expected_bpe = MoeSlotPrecision::from_affine_geometry(4, h, inter)
+                .unwrap()
+                .bytes_per_expert()
+                .unwrap();
+            let expected_routed = (2 * e * expected_bpe) as u64;
+
+            assert_eq!(
+                local.routed_expert_weight_bytes,
+                Some(expected_routed),
+                "{tag}"
+            );
+            assert_eq!(
+                local.routed_expert_weight_bytes, remote.routed_expert_weight_bytes,
+                "{tag}: routed_expert_weight_bytes delta must be 0"
+            );
+            assert_eq!(
+                local.non_expert_weight_bytes, remote.non_expert_weight_bytes,
+                "{tag}: non_expert_weight_bytes delta must be 0"
+            );
+            assert_eq!(
+                local.resident_weight_bytes, remote.resident_weight_bytes,
+                "{tag}: resident_weight_bytes delta must be 0"
+            );
+            assert_eq!(
+                local.disk_backed_weight_bytes, remote.disk_backed_weight_bytes,
+                "{tag}: disk_backed_weight_bytes delta must be 0"
+            );
+            assert_eq!(
+                local.joint_head_weight_bytes, remote.joint_head_weight_bytes,
+                "{tag}: joint_head_weight_bytes delta must be 0"
+            );
+            assert_eq!(
+                local.total_download_bytes, remote.total_download_bytes,
+                "{tag}: total_download_bytes delta must be 0"
+            );
+            assert_eq!(local.moe_layer_specs, remote.moe_layer_specs, "{tag}");
+            if with_clef {
+                assert_eq!(local.kind, ModelKind::Decision);
+                assert_eq!(remote.kind, ModelKind::Decision);
+                assert_eq!(local.joint_head_weight_bytes, expected_joint_bytes);
+                assert_eq!(
+                    local.non_expert_weight_bytes.unwrap(),
+                    (128 * h * 2) as u64 + expected_joint_bytes
+                );
+            }
+        }
+
+        // --- Case 2: MiniCpm5Moe Q4G128 (F32 scales/biases) & F32 ---
+        for (tag, is_affine_g128_f32) in [("minicpm5-q4g128-f32", true), ("minicpm5-f32", false)] {
+            let dir = base.join(tag);
+            std::fs::create_dir_all(&dir).unwrap();
+            let h = 256usize;
+            let dense_inter = 256usize;
+            let moe_inter = 128usize;
+            let vocab = 128usize;
+            let n_heads = 4usize;
+            let kv_heads = 2usize;
+            let head_dim = 64usize;
+            let q_out = n_heads * head_dim * 2; // use_gated_attention = true
+            let kv_out = kv_heads * head_dim;
+            let e = 4usize;
+            let top_k = 2usize;
+
+            let mut cfg_val = json!({
+                "architectures": ["MiniCPM5MoEForCausalLM"],
+                "model_type": "minicpm5_moe",
+                "hidden_act": "silu",
+                "hidden_size": h,
+                "intermediate_size": dense_inter,
+                "moe_intermediate_size": moe_inter,
+                "num_hidden_layers": 2,
+                "num_attention_heads": n_heads,
+                "num_key_value_heads": kv_heads,
+                "head_dim": head_dim,
+                "max_position_embeddings": 32768,
+                "vocab_size": vocab,
+                "n_routed_experts": e,
+                "n_shared_experts": 1,
+                "num_experts_per_tok": top_k,
+                "first_k_dense_replace": 1,
+                "routed_scaling_factor": 1.0,
+                "rms_norm_eps": 1e-6,
+                "rope_theta": 1000000.0,
+                "use_gated_attention": true,
+                "tie_word_embeddings": false
+            });
+            if is_affine_g128_f32 {
+                cfg_val["quantization"] = json!({ "bits": 4, "group_size": 128 });
+            }
+            let cfg_json = cfg_val.to_string();
+            std::fs::write(dir.join("config.json"), &cfg_json).unwrap();
+
+            let mut tensor_specs: Vec<(String, &'static str, Vec<usize>, usize)> = Vec::new();
+            let push_lin2d = |specs: &mut Vec<(String, &'static str, Vec<usize>, usize)>,
+                              base_name: &str,
+                              out_f: usize,
+                              in_f: usize| {
+                if is_affine_g128_f32 {
+                    let packed_in = in_f / 8;
+                    let groups_in = in_f / 128;
+                    specs.push((
+                        format!("{base_name}.weight"),
+                        "U32",
+                        vec![out_f, packed_in],
+                        out_f * packed_in * 4,
+                    ));
+                    specs.push((
+                        format!("{base_name}.scales"),
+                        "F32",
+                        vec![out_f, groups_in],
+                        out_f * groups_in * 4,
+                    ));
+                    specs.push((
+                        format!("{base_name}.biases"),
+                        "F32",
+                        vec![out_f, groups_in],
+                        out_f * groups_in * 4,
+                    ));
+                } else {
+                    specs.push((
+                        format!("{base_name}.weight"),
+                        "F32",
+                        vec![out_f, in_f],
+                        out_f * in_f * 4,
+                    ));
+                }
+            };
+
+            push_lin2d(&mut tensor_specs, "model.embed_tokens", vocab, h);
+            tensor_specs.push(("model.norm.weight".into(), "BF16", vec![h], h * 2));
+            push_lin2d(&mut tensor_specs, "lm_head", vocab, h);
+
+            for l in 0..2 {
+                let lp = format!("model.layers.{l}");
+                tensor_specs.push((
+                    format!("{lp}.input_layernorm.weight"),
+                    "BF16",
+                    vec![h],
+                    h * 2,
+                ));
+                tensor_specs.push((
+                    format!("{lp}.post_attention_layernorm.weight"),
+                    "BF16",
+                    vec![h],
+                    h * 2,
+                ));
+                push_lin2d(
+                    &mut tensor_specs,
+                    &format!("{lp}.self_attn.q_proj"),
+                    q_out,
+                    h,
+                );
+                push_lin2d(
+                    &mut tensor_specs,
+                    &format!("{lp}.self_attn.k_proj"),
+                    kv_out,
+                    h,
+                );
+                push_lin2d(
+                    &mut tensor_specs,
+                    &format!("{lp}.self_attn.v_proj"),
+                    kv_out,
+                    h,
+                );
+                push_lin2d(
+                    &mut tensor_specs,
+                    &format!("{lp}.self_attn.o_proj"),
+                    h,
+                    n_heads * head_dim,
+                );
+                if l == 0 {
+                    // Dense layer (`first_k_dense_replace = 1`).
+                    push_lin2d(
+                        &mut tensor_specs,
+                        &format!("{lp}.mlp.gate_proj"),
+                        dense_inter,
+                        h,
+                    );
+                    push_lin2d(
+                        &mut tensor_specs,
+                        &format!("{lp}.mlp.up_proj"),
+                        dense_inter,
+                        h,
+                    );
+                    push_lin2d(
+                        &mut tensor_specs,
+                        &format!("{lp}.mlp.down_proj"),
+                        h,
+                        dense_inter,
+                    );
+                } else {
+                    // Sparse MoE layer.
+                    tensor_specs.push((
+                        format!("{lp}.mlp.gate.weight"),
+                        "BF16",
+                        vec![e, h],
+                        e * h * 2,
+                    ));
+                    tensor_specs.push((
+                        format!("{lp}.mlp.gate.e_score_correction_bias"),
+                        "F32",
+                        vec![e],
+                        e * 4,
+                    ));
+                    push_lin2d(
+                        &mut tensor_specs,
+                        &format!("{lp}.mlp.shared_experts.gate_proj"),
+                        moe_inter,
+                        h,
+                    );
+                    push_lin2d(
+                        &mut tensor_specs,
+                        &format!("{lp}.mlp.shared_experts.up_proj"),
+                        moe_inter,
+                        h,
+                    );
+                    push_lin2d(
+                        &mut tensor_specs,
+                        &format!("{lp}.mlp.shared_experts.down_proj"),
+                        h,
+                        moe_inter,
+                    );
+                    if is_affine_g128_f32 {
+                        for (proj, out_f, in_f) in [
+                            ("gate_proj", moe_inter, h),
+                            ("up_proj", moe_inter, h),
+                            ("down_proj", h, moe_inter),
+                        ] {
+                            let packed_in = in_f / 8;
+                            let groups_in = in_f / 128;
+                            tensor_specs.push((
+                                format!("{lp}.mlp.switch_mlp.{proj}.weight"),
+                                "U32",
+                                vec![e, out_f, packed_in],
+                                e * out_f * packed_in * 4,
+                            ));
+                            tensor_specs.push((
+                                format!("{lp}.mlp.switch_mlp.{proj}.scales"),
+                                "F32",
+                                vec![e, out_f, groups_in],
+                                e * out_f * groups_in * 4,
+                            ));
+                            tensor_specs.push((
+                                format!("{lp}.mlp.switch_mlp.{proj}.biases"),
+                                "F32",
+                                vec![e, out_f, groups_in],
+                                e * out_f * groups_in * 4,
+                            ));
+                        }
+                    } else {
+                        for (proj, out_f, in_f) in [
+                            ("gate_proj", moe_inter, h),
+                            ("up_proj", moe_inter, h),
+                            ("down_proj", h, moe_inter),
+                        ] {
+                            tensor_specs.push((
+                                format!("{lp}.mlp.switch_mlp.{proj}.weight"),
+                                "F32",
+                                vec![e, out_f, in_f],
+                                e * out_f * in_f * 4,
+                            ));
+                        }
+                    }
+                }
+            }
+
+            let spec_refs: Vec<(&str, &str, Vec<usize>, usize)> = tensor_specs
+                .iter()
+                .map(|(n, d, s, b)| (n.as_str(), *d, s.clone(), *b))
+                .collect();
+            let (file_len, header_val) =
+                write_safetensors_file(&dir.join("model.safetensors"), &spec_refs);
+
+            let mut headers = HashMap::new();
+            headers.insert("model.safetensors".to_string(), header_val);
+            let meta = RemoteModelMetadata {
+                spec: hub::parse_hf_repo_spec(&format!("test/{tag}")).unwrap(),
+                config_json: cfg_json,
+                index_json: None,
+                files: vec![RemoteRepoFile {
+                    path: "model.safetensors".to_string(),
+                    size_bytes: file_len,
+                }],
+                safetensors_headers: headers,
+            };
+
+            let local = ModelProfile::from_local_dir(&dir).expect("local minicpm5 profile");
+            let remote =
+                ModelProfile::from_remote_metadata(&meta).expect("remote minicpm5 profile");
+
+            let expected_bpe = if is_affine_g128_f32 {
+                MoeSlotPrecision::from_affine_geometry(4, h, moe_inter)
+                    .unwrap()
+                    .bytes_per_expert()
+                    .unwrap()
+            } else {
+                MoeSlotPrecision::from_f32_geometry(h, moe_inter)
+                    .unwrap()
+                    .bytes_per_expert()
+                    .unwrap()
+            };
+            assert_eq!(
+                local.routed_expert_weight_bytes,
+                Some((e * expected_bpe) as u64),
+                "{tag}"
+            );
+            assert_eq!(
+                local.routed_expert_weight_bytes, remote.routed_expert_weight_bytes,
+                "{tag}: routed_expert_weight_bytes delta must be 0"
+            );
+            assert_eq!(
+                local.non_expert_weight_bytes, remote.non_expert_weight_bytes,
+                "{tag}: non_expert_weight_bytes delta must be 0"
+            );
+            assert_eq!(
+                local.resident_weight_bytes, remote.resident_weight_bytes,
+                "{tag}: resident_weight_bytes delta must be 0"
+            );
+            assert_eq!(
+                local.total_download_bytes, remote.total_download_bytes,
+                "{tag}: total_download_bytes delta must be 0"
+            );
+            assert_eq!(local.moe_layer_specs, remote.moe_layer_specs, "{tag}");
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn co_residency_phase1_prefix_cache_and_16g_scratch_accounting() {
+        let host_64g = mock_host(64, true);
+        let qwen4_bpe = MoeSlotPrecision::from_affine_geometry(4, 2048, 512)
+            .unwrap()
+            .bytes_per_expert()
+            .unwrap();
+        let qwen4 = make_moe_profile(
+            ModelArchitecture::Qwen4Moe,
+            ModelKind::Generation,
+            3584 * MIB,
+            40,
+            256,
+            8,
+            qwen4_bpe,
+            None,
+            0,
+            10,
+            2,
+            256,
+            30,
+            13 * MIB,
+            750 * MIB,
+            0,
+            11 * GIB,
+        );
+        let clef2 = make_moe_profile(
+            ModelArchitecture::Qwen4Moe,
+            ModelKind::Decision,
+            3584 * MIB + 218 * MIB,
+            40,
+            256,
+            8,
+            qwen4_bpe,
+            None,
+            0,
+            10,
+            2,
+            256,
+            30,
+            13 * MIB,
+            0,
+            218 * MIB,
+            11 * GIB,
+        );
+
+        // Explicit `CappedBytes` lets users pin two large MoE models simultaneously
+        // inside `safe_budget_bytes()` when co-residency without eviction is desired.
+        let capped_constraints = PlannerConstraints {
+            expert_residency: ExpertResidencyPolicy::CappedBytes(2 * GIB as usize),
+            ..PlannerConstraints::default()
+        };
+        let c_qwen4 = plan_runtime(&host_64g, &qwen4, &capped_constraints);
+        let c_clef2 = plan_runtime(&host_64g, &clef2, &capped_constraints);
+        let sum_peak = c_qwen4
+            .estimated_peak_uma_bytes
+            .saturating_add(c_clef2.estimated_peak_uma_bytes);
+        assert!(
+            sum_peak <= host_64g.safe_budget_bytes(),
+            "capped sum(peak)={sum_peak} must fit inside safe_budget={}",
+            host_64g.safe_budget_bytes()
+        );
+
+        // 16 GiB host (`B_safe = 9.5 GiB < B_anon_ceil = 9.6 GiB`) keeps full safe_budget
+        // planning without static halving while staying within safe UMA.
+        let host_16g = mock_host(16, false);
+        assert!(host_16g.safe_budget_bytes() < host_16g.anon_vm_ceiling_bytes());
+        let small_moe = make_moe_profile(
+            ModelArchitecture::MiniCpm5Moe,
+            ModelKind::Generation,
+            1024 * MIB,
+            4,
+            32,
+            2,
+            2 * MIB as usize,
+            None,
+            0,
+            4,
+            2,
+            128,
+            0,
+            0,
+            0,
+            0,
+            0,
+        );
+        let co_16g = plan_runtime(&host_16g, &small_moe, &PlannerConstraints::default());
+        assert!(
+            co_16g.estimated_peak_uma_bytes <= host_16g.safe_budget_bytes(),
+            "16G peak ({}) must stay <= safe_budget ({})",
+            co_16g.estimated_peak_uma_bytes,
+            host_16g.safe_budget_bytes()
+        );
+
+        // 24 GiB host with Qwen4-35B-A3B under Auto: MAX CONFIGURABLE CONTEXT matrix evaluates
+        // against `bounds.moe_min_bytes`, matching explicit `--context 131072` feasibility.
+        let host_24g = mock_host(24, false);
+        let plan_24g = plan_runtime(&host_24g, &qwen4, &PlannerConstraints::default());
+        let int8_row = plan_24g
+            .context_matrix
+            .iter()
+            .find(|r| r.kv_format == KvFormat::Int8)
+            .expect("INT8 row in context_matrix");
+        let c1_cell = int8_row
+            .cells
+            .iter()
+            .find(|c| c.concurrency == 1)
+            .expect("c=1 cell");
+        let explicit_128k = plan_runtime(
+            &host_24g,
+            &qwen4,
+            &PlannerConstraints {
+                context: Some(131_072),
+                kv_format: Some(KvFormat::Int8),
+                concurrency: Some(1),
+                ..PlannerConstraints::default()
+            },
+        );
+        assert!(explicit_128k.fits_safe_budget);
+        assert!(
+            c1_cell.max_context >= 131_072,
+            "24 GiB INT8 c=1 MAX CONFIGURABLE CONTEXT ({}) must reflect explicit --context 131072 feasibility via B_moe_min",
+            c1_cell.max_context
+        );
+    }
+
+    #[test]
+    fn multishard_qwen4_language_model_prefix_pad_ple_metadata_and_minicpm5_remote_parity_plus_mixed_quant(
+    ) {
+        let base = std::env::temp_dir().join(format!(
+            "genie_planner_multishard_parity_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let write_shard = |path: &Path,
+                           entries: Vec<(String, &'static str, Vec<usize>, usize)>|
+         -> (Value, u64) {
+            let mut header_map = serde_json::Map::new();
+            let mut off = 0usize;
+            for (name, dtype, shape, nbytes) in entries {
+                header_map.insert(
+                    name,
+                    json!({
+                        "dtype": dtype,
+                        "shape": shape,
+                        "data_offsets": [off, off + nbytes],
+                    }),
+                );
+                off += nbytes;
+            }
+            let header_val = Value::Object(header_map);
+            let hb = header_val.to_string().into_bytes();
+            let mut bytes = Vec::with_capacity(8 + hb.len() + off);
+            bytes.extend_from_slice(&(hb.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(&hb);
+            bytes.resize(8 + hb.len() + off, 0u8);
+            std::fs::write(path, &bytes).unwrap();
+            (header_val, bytes.len() as u64)
+        };
+
+        // 1. Multi-shard Qwen4 with `"language_model."` prefix, `qwen4::PAD_PREFIX`,
+        //    `ple_embedding.layer_multipliers` (non-expert!), and `ngram_embedding.weight` (PLE disk!).
+        let q4_dir = base.join("qwen4_multishard");
+        std::fs::create_dir_all(&q4_dir).unwrap();
+        let h = 128usize;
+        let inter = 128usize;
+        let e = 4usize;
+        let q4_cfg = format!(
+            r#"{{
+                "model_type": "qwen4_moe",
+                "architectures": ["Qwen4MoeForConditionalGeneration"],
+                "quantization": {{ "group_size": 64, "bits": 4 }},
+                "text_config": {{
+                    "model_type": "qwen4_moe_text",
+                    "hidden_size": {h},
+                    "num_hidden_layers": 1,
+                    "num_attention_heads": 4,
+                    "num_key_value_heads": 2,
+                    "head_dim": 32,
+                    "vocab_size": 64,
+                    "max_position_embeddings": 65536,
+                    "rms_norm_eps": 1e-6,
+                    "full_attention_interval": 4,
+                    "layer_types": ["linear_attention"],
+                    "linear_num_key_heads": 2,
+                    "linear_num_value_heads": 2,
+                    "linear_key_head_dim": 32,
+                    "linear_value_head_dim": 32,
+                    "linear_conv_kernel_dim": 4,
+                    "indexer_num_heads": 2,
+                    "indexer_kv_heads": 1,
+                    "indexer_head_dim": 32,
+                    "indexer_budget": 128,
+                    "indexer_compress_ratio": 4,
+                    "num_experts": {e},
+                    "num_experts_per_tok": 2,
+                    "moe_intermediate_size": {inter},
+                    "shared_expert_intermediate_size": {inter},
+                    "norm_topk_prob": true,
+                    "hc_count": 2,
+                    "hc_lowrank": 32,
+                    "ple_layer_ids": [1],
+                    "ple_embed_dim": 64,
+                    "ple_conv_kernel_size": 4,
+                    "ngram_size": 3,
+                    "heads_per_ngram": 2,
+                    "ngram_vocab_size_base": 32,
+                    "make_ngram_vocab_size_divisible_by": 16,
+                    "split_ngram_parts": 1,
+                    "seed": 42,
+                    "output_gate_type": "sigmoid",
+                    "eos_token_id": [1],
+                    "rope_parameters": {{
+                        "rope_theta": 1000000.0,
+                        "partial_rotary_factor": 0.25,
+                        "mrope_section": [2, 1, 1],
+                        "mrope_interleaved": true
+                    }}
+                }}
+            }}"#
+        );
+        std::fs::write(q4_dir.join("config.json"), &q4_cfg).unwrap();
+
+        let s1_name = "model-00001-of-00003.safetensors";
+        let s2_name = "model-00002-of-00003.safetensors";
+        let s3_name = "model-00003-of-00003.safetensors";
+        let (h1, len1) = write_shard(
+            &q4_dir.join(s1_name),
+            vec![
+                (
+                    "language_model.embed_tokens.weight".to_string(),
+                    "BF16",
+                    vec![64, h],
+                    64 * h * 2,
+                ),
+                (format!("{}000001", qwen4::PAD_PREFIX), "U8", vec![256], 256),
+                (
+                    "language_model.layers.0.ple.ple_embedding.layer_multipliers".to_string(),
+                    "F32",
+                    vec![2],
+                    8,
+                ),
+            ],
+        );
+        let packed_cols = (h * 4) / 32;
+        let sb_cols = h / 64;
+        let w_bytes = e * inter * packed_cols * 4;
+        let sb_bytes = e * inter * sb_cols * 2;
+        let (h2, len2) = write_shard(
+            &q4_dir.join(s2_name),
+            vec![
+                (
+                    "language_model.layers.0.mlp.switch_mlp.gate_proj.weight".to_string(),
+                    "U32",
+                    vec![e, inter, packed_cols],
+                    w_bytes,
+                ),
+                (
+                    "language_model.layers.0.mlp.switch_mlp.gate_proj.scales".to_string(),
+                    "BF16",
+                    vec![e, inter, sb_cols],
+                    sb_bytes,
+                ),
+                (
+                    "language_model.layers.0.mlp.switch_mlp.gate_proj.biases".to_string(),
+                    "BF16",
+                    vec![e, inter, sb_cols],
+                    sb_bytes,
+                ),
+                (
+                    "language_model.layers.0.mlp.switch_mlp.up_proj.weight".to_string(),
+                    "U32",
+                    vec![e, inter, packed_cols],
+                    w_bytes,
+                ),
+                (
+                    "language_model.layers.0.mlp.switch_mlp.up_proj.scales".to_string(),
+                    "BF16",
+                    vec![e, inter, sb_cols],
+                    sb_bytes,
+                ),
+                (
+                    "language_model.layers.0.mlp.switch_mlp.up_proj.biases".to_string(),
+                    "BF16",
+                    vec![e, inter, sb_cols],
+                    sb_bytes,
+                ),
+                (
+                    "language_model.layers.0.mlp.switch_mlp.down_proj.weight".to_string(),
+                    "U32",
+                    vec![e, h, packed_cols],
+                    w_bytes,
+                ),
+                (
+                    "language_model.layers.0.mlp.switch_mlp.down_proj.scales".to_string(),
+                    "BF16",
+                    vec![e, h, sb_cols],
+                    sb_bytes,
+                ),
+                (
+                    "language_model.layers.0.mlp.switch_mlp.down_proj.biases".to_string(),
+                    "BF16",
+                    vec![e, h, sb_cols],
+                    sb_bytes,
+                ),
+            ],
+        );
+        let ple_table_bytes = 256 * 64 * 2;
+        let (h3, len3) = write_shard(
+            &q4_dir.join(s3_name),
+            vec![(
+                "language_model.layers.0.ple.ple_embedding.ngram_embedding.weight".to_string(),
+                "BF16",
+                vec![256, 64],
+                ple_table_bytes,
+            )],
+        );
+        let mut weight_map = serde_json::Map::new();
+        for (shard_name, hdr) in [(s1_name, &h1), (s2_name, &h2), (s3_name, &h3)] {
+            for k in hdr.as_object().unwrap().keys() {
+                weight_map.insert(k.clone(), Value::String(shard_name.to_string()));
+            }
+        }
+        let idx_json = json!({
+            "metadata": { "total_size": len1 + len2 + len3 },
+            "weight_map": weight_map,
+        })
+        .to_string();
+        std::fs::write(q4_dir.join("model.safetensors.index.json"), &idx_json).unwrap();
+
+        let files = vec![
+            RemoteRepoFile {
+                path: s1_name.to_string(),
+                size_bytes: len1,
+            },
+            RemoteRepoFile {
+                path: s2_name.to_string(),
+                size_bytes: len2,
+            },
+            RemoteRepoFile {
+                path: s3_name.to_string(),
+                size_bytes: len3,
+            },
+        ];
+        let selected = hub::select_remote_header_shards(&q4_cfg, Some(&idx_json), &files);
+        assert_eq!(selected, vec![s1_name, s2_name, s3_name]);
+
+        let mut headers = HashMap::new();
+        headers.insert(s1_name.to_string(), h1);
+        headers.insert(s2_name.to_string(), h2);
+        headers.insert(s3_name.to_string(), h3);
+        let meta = RemoteModelMetadata {
+            spec: hub::parse_hf_repo_spec("test/qwen4-multishard").unwrap(),
+            config_json: q4_cfg.clone(),
+            index_json: Some(idx_json),
+            files,
+            safetensors_headers: headers,
+        };
+        let local_q4 = ModelProfile::from_local_dir(&q4_dir).expect("local multishard qwen4");
+        let remote_q4 = ModelProfile::from_remote_metadata(&meta).expect("remote multishard qwen4");
+        assert_eq!(
+            local_q4.disk_backed_weight_bytes, ple_table_bytes as u64,
+            "ple_embedding.layer_multipliers must NOT be classified as PLE disk bytes"
+        );
+        assert_eq!(
+            local_q4.disk_backed_weight_bytes,
+            remote_q4.disk_backed_weight_bytes
+        );
+        assert_eq!(
+            local_q4.non_expert_weight_bytes,
+            remote_q4.non_expert_weight_bytes
+        );
+        assert_eq!(
+            local_q4.routed_expert_weight_bytes,
+            remote_q4.routed_expert_weight_bytes
+        );
+        assert_eq!(
+            local_q4.resident_weight_bytes,
+            remote_q4.resident_weight_bytes
+        );
+        assert_eq!(local_q4.moe_layer_specs, remote_q4.moe_layer_specs);
+
+        // 2. Local cold-tier `expert-hotset.json` v2 probe on `q4_dir`:
+        let weights_digest = qwen4::Qwen4Weights::open(&q4_dir)
+            .unwrap()
+            .weight_identity()
+            .to_string();
+        let cold_dir = base.join("cold_cache");
+        let ns_dir = cold_dir.join("0123456789abcdef");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let hotset = ExpertHotsetProfile {
+            version: 2,
+            weights_digest: weights_digest.clone(),
+            num_layers: 1,
+            num_experts: e,
+            layers: vec![blocks::LayerHotset {
+                layer: 0,
+                hot_experts: vec![0, 1],
+                sorted_mass: vec![0.99, 0.99, 0.01, 0.01],
+            }],
+        };
+        hotset
+            .save_atomic(&ns_dir.join(blocks::EXPERT_HOTSET_FILENAME))
+            .unwrap();
+
+        let probed = probe_local_expert_hotset(
+            &q4_dir,
+            &local_q4,
+            ExpertResidencyPolicy::Auto,
+            Some(&cold_dir),
+        )
+        .expect("must load validated v2 expert-hotset.json from namespace subdir");
+        assert_eq!(probed.weights_digest, weights_digest);
+        assert!(
+            probe_local_expert_hotset(
+                &q4_dir,
+                &local_q4,
+                ExpertResidencyPolicy::ForceResident,
+                Some(&cold_dir),
+            )
+            .is_none(),
+            "ForceResident must never load expert-hotset.json"
+        );
+        assert!(
+            probe_local_expert_hotset(&q4_dir, &local_q4, ExpertResidencyPolicy::Auto, None)
+                .is_none(),
+            "disabled cold_dir must not load expert-hotset.json"
+        );
+
+        let mut host_m5 = mock_host(64, true);
+        host_m5.chip_name = "Apple M5 Max".to_string();
+        let mut constraints = PlannerConstraints::default();
+        constraints.apply_local_expert_hotset(&host_m5, &q4_dir, &local_q4, Some(&cold_dir));
+        assert!(constraints.hotset_profile.is_some());
+        assert_eq!(constraints.hotset_knee_bandwidths, Some((546.0e9, 6.0e9)));
+
+        // 2b. Multi-shard MiniCPM5 (`model-00001-of-00002` trunk + `model-00002-of-00002` experts):
+        //     verify `select_remote_header_shards` fetches ALL active shards and 0-byte local-vs-remote parity.
+        let m5_multi_dir = base.join("minicpm5_multishard");
+        std::fs::create_dir_all(&m5_multi_dir).unwrap();
+        let m5_multi_cfg = json!({
+            "architectures": ["MiniCPM5MoEForCausalLM"],
+            "model_type": "minicpm5_moe",
+            "hidden_size": h,
+            "intermediate_size": inter,
+            "moe_intermediate_size": inter,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 32,
+            "max_position_embeddings": 65536,
+            "vocab_size": 64,
+            "n_routed_experts": e,
+            "n_shared_experts": 0,
+            "num_experts_per_tok": 2,
+            "first_k_dense_replace": 0,
+            "routed_scaling_factor": 1.0,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 10000.0,
+            "use_gated_attention": true,
+            "tie_word_embeddings": true,
+            "quantization": { "group_size": 64, "bits": 4 }
+        })
+        .to_string();
+        std::fs::write(m5_multi_dir.join("config.json"), &m5_multi_cfg).unwrap();
+        let m5_s1 = "model-00001-of-00002.safetensors";
+        let m5_s2 = "model-00002-of-00002.safetensors";
+        let (m5_h1, m5_len1) = write_shard(
+            &m5_multi_dir.join(m5_s1),
+            vec![
+                (
+                    "model.embed_tokens.weight".to_string(),
+                    "BF16",
+                    vec![64, h],
+                    64 * h * 2,
+                ),
+                ("model.norm.weight".to_string(), "BF16", vec![h], h * 2),
+                (
+                    "model.layers.0.input_layernorm.weight".to_string(),
+                    "BF16",
+                    vec![h],
+                    h * 2,
+                ),
+                (
+                    "model.layers.0.post_attention_layernorm.weight".to_string(),
+                    "BF16",
+                    vec![h],
+                    h * 2,
+                ),
+                (
+                    "model.layers.0.self_attn.q_proj.weight".to_string(),
+                    "BF16",
+                    vec![4 * 32 * 2, h],
+                    4 * 32 * 2 * h * 2,
+                ),
+                (
+                    "model.layers.0.self_attn.k_proj.weight".to_string(),
+                    "BF16",
+                    vec![2 * 32, h],
+                    2 * 32 * h * 2,
+                ),
+                (
+                    "model.layers.0.self_attn.v_proj.weight".to_string(),
+                    "BF16",
+                    vec![2 * 32, h],
+                    2 * 32 * h * 2,
+                ),
+                (
+                    "model.layers.0.self_attn.o_proj.weight".to_string(),
+                    "BF16",
+                    vec![h, 4 * 32],
+                    h * 4 * 32 * 2,
+                ),
+                (
+                    "model.layers.0.mlp.gate.weight".to_string(),
+                    "BF16",
+                    vec![e, h],
+                    e * h * 2,
+                ),
+                (
+                    "model.layers.0.mlp.gate.e_score_correction_bias".to_string(),
+                    "F32",
+                    vec![e],
+                    e * 4,
+                ),
+            ],
+        );
+        let (m5_h2, m5_len2) = write_shard(
+            &m5_multi_dir.join(m5_s2),
+            vec![
+                (
+                    "model.layers.0.mlp.switch_mlp.gate_proj.weight".to_string(),
+                    "U32",
+                    vec![e, inter, packed_cols],
+                    w_bytes,
+                ),
+                (
+                    "model.layers.0.mlp.switch_mlp.gate_proj.scales".to_string(),
+                    "BF16",
+                    vec![e, inter, sb_cols],
+                    sb_bytes,
+                ),
+                (
+                    "model.layers.0.mlp.switch_mlp.gate_proj.biases".to_string(),
+                    "BF16",
+                    vec![e, inter, sb_cols],
+                    sb_bytes,
+                ),
+                (
+                    "model.layers.0.mlp.switch_mlp.up_proj.weight".to_string(),
+                    "U32",
+                    vec![e, inter, packed_cols],
+                    w_bytes,
+                ),
+                (
+                    "model.layers.0.mlp.switch_mlp.up_proj.scales".to_string(),
+                    "BF16",
+                    vec![e, inter, sb_cols],
+                    sb_bytes,
+                ),
+                (
+                    "model.layers.0.mlp.switch_mlp.up_proj.biases".to_string(),
+                    "BF16",
+                    vec![e, inter, sb_cols],
+                    sb_bytes,
+                ),
+                (
+                    "model.layers.0.mlp.switch_mlp.down_proj.weight".to_string(),
+                    "U32",
+                    vec![e, h, packed_cols],
+                    w_bytes,
+                ),
+                (
+                    "model.layers.0.mlp.switch_mlp.down_proj.scales".to_string(),
+                    "BF16",
+                    vec![e, h, sb_cols],
+                    sb_bytes,
+                ),
+                (
+                    "model.layers.0.mlp.switch_mlp.down_proj.biases".to_string(),
+                    "BF16",
+                    vec![e, h, sb_cols],
+                    sb_bytes,
+                ),
+            ],
+        );
+        let mut m5_wmap = serde_json::Map::new();
+        for (sn, hdr) in [(m5_s1, &m5_h1), (m5_s2, &m5_h2)] {
+            for k in hdr.as_object().unwrap().keys() {
+                m5_wmap.insert(k.clone(), Value::String(sn.to_string()));
+            }
+        }
+        let m5_idx_json = json!({
+            "metadata": { "total_size": m5_len1 + m5_len2 },
+            "weight_map": m5_wmap,
+        })
+        .to_string();
+        std::fs::write(
+            m5_multi_dir.join("model.safetensors.index.json"),
+            &m5_idx_json,
+        )
+        .unwrap();
+        let m5_files = vec![
+            RemoteRepoFile {
+                path: m5_s1.to_string(),
+                size_bytes: m5_len1,
+            },
+            RemoteRepoFile {
+                path: m5_s2.to_string(),
+                size_bytes: m5_len2,
+            },
+        ];
+        assert_eq!(
+            hub::select_remote_header_shards(&m5_multi_cfg, Some(&m5_idx_json), &m5_files),
+            vec![m5_s1, m5_s2]
+        );
+        let mut m5_multi_headers = HashMap::new();
+        m5_multi_headers.insert(m5_s1.to_string(), m5_h1);
+        m5_multi_headers.insert(m5_s2.to_string(), m5_h2);
+        let m5_multi_meta = RemoteModelMetadata {
+            spec: hub::parse_hf_repo_spec("test/minicpm5-multishard").unwrap(),
+            config_json: m5_multi_cfg,
+            index_json: Some(m5_idx_json),
+            files: m5_files,
+            safetensors_headers: m5_multi_headers,
+        };
+        let local_m5_multi = ModelProfile::from_local_dir(&m5_multi_dir).unwrap();
+        let remote_m5_multi = ModelProfile::from_remote_metadata(&m5_multi_meta).unwrap();
+        assert_eq!(
+            local_m5_multi.non_expert_weight_bytes,
+            remote_m5_multi.non_expert_weight_bytes
+        );
+        assert_eq!(
+            local_m5_multi.routed_expert_weight_bytes,
+            remote_m5_multi.routed_expert_weight_bytes
+        );
+        assert_eq!(
+            local_m5_multi.resident_weight_bytes,
+            remote_m5_multi.resident_weight_bytes
+        );
+        assert_eq!(
+            local_m5_multi.moe_layer_specs,
+            remote_m5_multi.moe_layer_specs
+        );
+
+        // 3. Intra-layer mixed quant bit-widths (`gate/up = Q4`, `down = Q8`) disable streaming
+        //    cleanly in BOTH local and remote profiles for Qwen4 and MiniCPM5.
+        let q4_mixed_dir = base.join("qwen4_mixed_quant");
+        std::fs::create_dir_all(&q4_mixed_dir).unwrap();
+        std::fs::write(q4_mixed_dir.join("config.json"), &q4_cfg).unwrap();
+        let packed_q8 = (inter * 8) / 32;
+        let w_q8_bytes = e * h * packed_q8 * 4;
+        let (hm, lenm) = write_shard(
+            &q4_mixed_dir.join("model.safetensors"),
+            vec![
+                (
+                    "language_model.embed_tokens.weight".to_string(),
+                    "BF16",
+                    vec![64, h],
+                    64 * h * 2,
+                ),
+                (
+                    "language_model.layers.0.mlp.switch_mlp.gate_proj.weight".to_string(),
+                    "U32",
+                    vec![e, inter, packed_cols],
+                    w_bytes,
+                ),
+                (
+                    "language_model.layers.0.mlp.switch_mlp.gate_proj.scales".to_string(),
+                    "BF16",
+                    vec![e, inter, sb_cols],
+                    sb_bytes,
+                ),
+                (
+                    "language_model.layers.0.mlp.switch_mlp.gate_proj.biases".to_string(),
+                    "BF16",
+                    vec![e, inter, sb_cols],
+                    sb_bytes,
+                ),
+                (
+                    "language_model.layers.0.mlp.switch_mlp.up_proj.weight".to_string(),
+                    "U32",
+                    vec![e, inter, packed_cols],
+                    w_bytes,
+                ),
+                (
+                    "language_model.layers.0.mlp.switch_mlp.up_proj.scales".to_string(),
+                    "BF16",
+                    vec![e, inter, sb_cols],
+                    sb_bytes,
+                ),
+                (
+                    "language_model.layers.0.mlp.switch_mlp.up_proj.biases".to_string(),
+                    "BF16",
+                    vec![e, inter, sb_cols],
+                    sb_bytes,
+                ),
+                (
+                    "language_model.layers.0.mlp.switch_mlp.down_proj.weight".to_string(),
+                    "U32",
+                    vec![e, h, packed_q8],
+                    w_q8_bytes,
+                ),
+                (
+                    "language_model.layers.0.mlp.switch_mlp.down_proj.scales".to_string(),
+                    "BF16",
+                    vec![e, h, sb_cols],
+                    sb_bytes,
+                ),
+                (
+                    "language_model.layers.0.mlp.switch_mlp.down_proj.biases".to_string(),
+                    "BF16",
+                    vec![e, h, sb_cols],
+                    sb_bytes,
+                ),
+            ],
+        );
+        let mut mixed_headers = HashMap::new();
+        mixed_headers.insert("model.safetensors".to_string(), hm);
+        let mixed_meta = RemoteModelMetadata {
+            spec: hub::parse_hf_repo_spec("test/qwen4-mixed").unwrap(),
+            config_json: q4_cfg,
+            index_json: None,
+            files: vec![RemoteRepoFile {
+                path: "model.safetensors".to_string(),
+                size_bytes: lenm,
+            }],
+            safetensors_headers: mixed_headers,
+        };
+        let local_mixed_q4 = ModelProfile::from_local_dir(&q4_mixed_dir).unwrap();
+        let remote_mixed_q4 = ModelProfile::from_remote_metadata(&mixed_meta).unwrap();
+        for (label, prof) in [("local", &local_mixed_q4), ("remote", &remote_mixed_q4)] {
+            assert_eq!(
+                prof.non_expert_weight_bytes, None,
+                "qwen4 {label} mixed quant"
+            );
+            assert_eq!(
+                prof.routed_expert_weight_bytes, None,
+                "qwen4 {label} mixed quant"
+            );
+            assert!(prof.moe_layer_specs.is_empty(), "qwen4 {label} mixed quant");
+            let p = plan_runtime(&host_m5, prof, &PlannerConstraints::default());
+            assert!(
+                !p.expert_streaming_expected,
+                "qwen4 {label} mixed quant must disable streaming"
+            );
+        }
+        assert_eq!(
+            local_mixed_q4.resident_weight_bytes,
+            remote_mixed_q4.resident_weight_bytes
+        );
+
+        // MiniCPM5 intra-layer mixed quant (`gate/up = Q4`, `down = Q8`) local & remote:
+        let m5_dir = base.join("minicpm5_mixed_quant");
+        std::fs::create_dir_all(&m5_dir).unwrap();
+        let m5_cfg = json!({
+            "architectures": ["MiniCPM5MoEForCausalLM"],
+            "model_type": "minicpm5_moe",
+            "hidden_size": h,
+            "intermediate_size": inter,
+            "moe_intermediate_size": inter,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 32,
+            "max_position_embeddings": 65536,
+            "vocab_size": 64,
+            "n_routed_experts": e,
+            "n_shared_experts": 0,
+            "num_experts_per_tok": 2,
+            "first_k_dense_replace": 0,
+            "routed_scaling_factor": 1.0,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 10000.0,
+            "use_gated_attention": true,
+            "tie_word_embeddings": true,
+            "quantization": { "group_size": 64, "bits": 4 },
+            "quantization_config": {
+                "group_size": 64,
+                "bits": 4,
+                "model.layers.0.mlp.switch_mlp.down_proj": { "group_size": 64, "bits": 8 }
+            }
+        })
+        .to_string();
+        std::fs::write(m5_dir.join("config.json"), &m5_cfg).unwrap();
+        let (hm5, lenm5) = write_shard(
+            &m5_dir.join("model.safetensors"),
+            vec![
+                (
+                    "model.embed_tokens.weight".to_string(),
+                    "BF16",
+                    vec![64, h],
+                    64 * h * 2,
+                ),
+                ("model.norm.weight".to_string(), "BF16", vec![h], h * 2),
+                (
+                    "model.layers.0.input_layernorm.weight".to_string(),
+                    "BF16",
+                    vec![h],
+                    h * 2,
+                ),
+                (
+                    "model.layers.0.post_attention_layernorm.weight".to_string(),
+                    "BF16",
+                    vec![h],
+                    h * 2,
+                ),
+                (
+                    "model.layers.0.self_attn.q_proj.weight".to_string(),
+                    "BF16",
+                    vec![4 * 32 * 2, h],
+                    4 * 32 * 2 * h * 2,
+                ),
+                (
+                    "model.layers.0.self_attn.k_proj.weight".to_string(),
+                    "BF16",
+                    vec![2 * 32, h],
+                    2 * 32 * h * 2,
+                ),
+                (
+                    "model.layers.0.self_attn.v_proj.weight".to_string(),
+                    "BF16",
+                    vec![2 * 32, h],
+                    2 * 32 * h * 2,
+                ),
+                (
+                    "model.layers.0.self_attn.o_proj.weight".to_string(),
+                    "BF16",
+                    vec![h, 4 * 32],
+                    h * 4 * 32 * 2,
+                ),
+                (
+                    "model.layers.0.mlp.gate.weight".to_string(),
+                    "BF16",
+                    vec![e, h],
+                    e * h * 2,
+                ),
+                (
+                    "model.layers.0.mlp.gate.e_score_correction_bias".to_string(),
+                    "F32",
+                    vec![e],
+                    e * 4,
+                ),
+                (
+                    "model.layers.0.mlp.switch_mlp.gate_proj.weight".to_string(),
+                    "U32",
+                    vec![e, inter, packed_cols],
+                    w_bytes,
+                ),
+                (
+                    "model.layers.0.mlp.switch_mlp.gate_proj.scales".to_string(),
+                    "BF16",
+                    vec![e, inter, sb_cols],
+                    sb_bytes,
+                ),
+                (
+                    "model.layers.0.mlp.switch_mlp.gate_proj.biases".to_string(),
+                    "BF16",
+                    vec![e, inter, sb_cols],
+                    sb_bytes,
+                ),
+                (
+                    "model.layers.0.mlp.switch_mlp.up_proj.weight".to_string(),
+                    "U32",
+                    vec![e, inter, packed_cols],
+                    w_bytes,
+                ),
+                (
+                    "model.layers.0.mlp.switch_mlp.up_proj.scales".to_string(),
+                    "BF16",
+                    vec![e, inter, sb_cols],
+                    sb_bytes,
+                ),
+                (
+                    "model.layers.0.mlp.switch_mlp.up_proj.biases".to_string(),
+                    "BF16",
+                    vec![e, inter, sb_cols],
+                    sb_bytes,
+                ),
+                (
+                    "model.layers.0.mlp.switch_mlp.down_proj.weight".to_string(),
+                    "U32",
+                    vec![e, h, packed_q8],
+                    w_q8_bytes,
+                ),
+                (
+                    "model.layers.0.mlp.switch_mlp.down_proj.scales".to_string(),
+                    "BF16",
+                    vec![e, h, sb_cols],
+                    sb_bytes,
+                ),
+                (
+                    "model.layers.0.mlp.switch_mlp.down_proj.biases".to_string(),
+                    "BF16",
+                    vec![e, h, sb_cols],
+                    sb_bytes,
+                ),
+            ],
+        );
+        let mut m5_headers = HashMap::new();
+        m5_headers.insert("model.safetensors".to_string(), hm5);
+        let m5_meta = RemoteModelMetadata {
+            spec: hub::parse_hf_repo_spec("test/minicpm5-mixed").unwrap(),
+            config_json: m5_cfg,
+            index_json: None,
+            files: vec![RemoteRepoFile {
+                path: "model.safetensors".to_string(),
+                size_bytes: lenm5,
+            }],
+            safetensors_headers: m5_headers,
+        };
+        let local_mixed_m5 = ModelProfile::from_local_dir(&m5_dir).unwrap();
+        let remote_mixed_m5 = ModelProfile::from_remote_metadata(&m5_meta).unwrap();
+        for (label, prof) in [("local", &local_mixed_m5), ("remote", &remote_mixed_m5)] {
+            assert_eq!(
+                prof.non_expert_weight_bytes, None,
+                "minicpm5 {label} mixed quant"
+            );
+            assert_eq!(
+                prof.routed_expert_weight_bytes, None,
+                "minicpm5 {label} mixed quant"
+            );
+            assert!(
+                prof.moe_layer_specs.is_empty(),
+                "minicpm5 {label} mixed quant"
+            );
+            let p = plan_runtime(&host_m5, prof, &PlannerConstraints::default());
+            assert!(
+                !p.expert_streaming_expected,
+                "minicpm5 {label} mixed quant must disable streaming"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
