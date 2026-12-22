@@ -138,6 +138,8 @@ pub struct StatusOptions {
     pub watch: bool,
     pub interval: Duration,
     pub control_socket: Option<PathBuf>,
+    pub show_args: bool,
+    pub model_filter: Option<String>,
 }
 
 impl Default for StatusOptions {
@@ -146,6 +148,8 @@ impl Default for StatusOptions {
             watch: false,
             interval: DEFAULT_WATCH_INTERVAL,
             control_socket: None,
+            show_args: false,
+            model_filter: None,
         }
     }
 }
@@ -221,7 +225,8 @@ pub struct GenieStatusSnapshot {
     pub cold_cache: ColdCacheStatus,
 }
 
-/// Parse `genie ps` CLI arguments (`--watch`/`-w`, `--interval <dur>`, `--control-socket <path>`).
+/// Parse `genie ps` CLI arguments (`--watch`/`-w`, `--interval <dur>`,
+/// `--args [model]`, `--control-socket <path>`).
 pub fn parse_status_args(arguments: &[String]) -> Result<StatusOptions, String> {
     let mut options = StatusOptions::default();
     let mut i = 0usize;
@@ -238,6 +243,10 @@ pub fn parse_status_args(arguments: &[String]) -> Result<StatusOptions, String> 
                 options.interval = parse_watch_interval(raw)?;
                 i += 2;
             }
+            "--args" => {
+                options.show_args = true;
+                i += 1;
+            }
             "--control-socket" => {
                 let raw = arguments
                     .get(i + 1)
@@ -248,10 +257,30 @@ pub fn parse_status_args(arguments: &[String]) -> Result<StatusOptions, String> 
                 options.control_socket = Some(PathBuf::from(raw.trim()));
                 i += 2;
             }
-            other => {
+            other if other.starts_with('-') => {
                 return Err(format!("unknown option '{other}'"));
             }
+            positional => {
+                let trimmed = positional.trim();
+                if trimmed.is_empty() {
+                    return Err("model filter must not be empty".to_string());
+                }
+                if options.model_filter.is_some() {
+                    return Err(format!("unexpected extra argument '{positional}'"));
+                }
+                options.model_filter = Some(trimmed.to_string());
+                i += 1;
+            }
         }
+    }
+    if options.show_args && options.watch {
+        return Err("--args cannot be combined with --watch".to_string());
+    }
+    if options.model_filter.is_some() && !options.show_args {
+        return Err(format!(
+            "unexpected argument '{}'; pass --args to filter attached model commands",
+            options.model_filter.as_deref().unwrap_or("")
+        ));
     }
     Ok(options)
 }
@@ -633,6 +662,20 @@ fn extract_serve_flag_value(command: &str, flag: &str) -> Option<String> {
     found
 }
 
+fn resolve_active_registry(
+    has_running_launchd: bool,
+    plist_registry: Option<PathBuf>,
+    foreground_registry: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if has_running_launchd {
+        // When launchd is the active daemon, omitting `--registry` means it uses
+        // the default registry path — never a foreign foreground serve process.
+        plist_registry
+    } else {
+        foreground_registry.or(plist_registry)
+    }
+}
+
 /// Discover the active Genie control socket and whether any live Genie service
 /// (LaunchAgent or standalone `genie serve`) is currently running.
 ///
@@ -693,7 +736,12 @@ pub(crate) fn discover_active_control_socket(
         plist_sock.unwrap_or_else(registry::default_control_socket_path)
     };
 
-    (socket, has_live_service, plist_registry)
+    let fg_registry = foreground_procs
+        .iter()
+        .find_map(|p| extract_serve_flag_value(&p.command, "--registry").map(PathBuf::from));
+    let active_registry = resolve_active_registry(has_running_launchd, plist_registry, fg_registry);
+
+    (socket, has_live_service, active_registry)
 }
 
 fn is_genie_serve_command(command: &str) -> bool {
@@ -734,6 +782,10 @@ pub fn collect_status_with(control_socket: Option<&Path>) -> Result<GenieStatusS
         extract_plist_flag_value(summary, "--control-socket", registry::CONTROL_SOCKET_ENV)
             .map(PathBuf::from)
     });
+    let plist_registry = plist_summary.as_ref().and_then(|summary| {
+        extract_plist_flag_value(summary, "--registry", registry::MODEL_REGISTRY_ENV)
+            .map(PathBuf::from)
+    });
     let caller_env_control_socket = std::env::var(registry::CONTROL_SOCKET_ENV)
         .ok()
         .map(|v| v.trim().to_string())
@@ -741,6 +793,7 @@ pub fn collect_status_with(control_socket: Option<&Path>) -> Result<GenieStatusS
         .map(PathBuf::from);
     let has_running_launchd = services.iter().any(|svc| svc.pid.is_some());
     let mut foreground_control_socket: Option<PathBuf> = None;
+    let mut foreground_registry: Option<PathBuf> = None;
 
     let processes = query_processes();
     let mut rows = Vec::new();
@@ -828,6 +881,10 @@ pub fn collect_status_with(control_socket: Option<&Path>) -> Result<GenieStatusS
             foreground_control_socket =
                 extract_serve_flag_value(&proc.command, "--control-socket").map(PathBuf::from);
         }
+        if foreground_registry.is_none() {
+            foreground_registry =
+                extract_serve_flag_value(&proc.command, "--registry").map(PathBuf::from);
+        }
         rows.push(ServiceProcessRow {
             pid: Some(chosen.pid),
             mode: "foreground".to_string(),
@@ -862,7 +919,7 @@ pub fn collect_status_with(control_socket: Option<&Path>) -> Result<GenieStatusS
         })
         .flatten();
 
-    let attached_models = if let Some(ref ctrl) = control_status {
+    let mut attached_models = if let Some(ref ctrl) = control_status {
         let loaded_count = ctrl.models.iter().filter(|m| m.state == "loaded").count();
         let summary = match ctrl.models.len() {
             0 => "(empty — run `genie attach`)".to_string(),
@@ -879,6 +936,17 @@ pub fn collect_status_with(control_socket: Option<&Path>) -> Result<GenieStatusS
     } else {
         Vec::new()
     };
+
+    // Hydrate `arguments` from the persisted registry when connected to an older
+    // running Genie daemon whose `/v1/admin/status` payload omits `arguments`.
+    if attached_models.iter().any(|m| m.arguments.is_empty()) {
+        let reg_path =
+            resolve_active_registry(has_running_launchd, plist_registry, foreground_registry)
+                .unwrap_or_else(registry::default_registry_path);
+        if let Ok(persisted) = registry::load_persisted_registry(&reg_path) {
+            hydrate_attached_arguments(&mut attached_models, &persisted);
+        }
+    }
 
     let total_rss_bytes: u64 = rows.iter().map(|r| r.rss_bytes).sum();
     let total_cpu_percent: f64 = rows.iter().map(|r| r.cpu_percent).sum::<f64>().max(0.0) + 0.0;
@@ -1856,8 +1924,141 @@ where
     })
 }
 
-/// Run `genie ps` once or continuously when `--watch` is set.
+/// Quote a CLI token for safe POSIX (`bash`/`zsh`) copy-paste, leaving plain
+/// flags, numbers, paths, and Hugging Face repo specs unquoted for readability.
+pub fn shell_quote_arg(arg: &str) -> String {
+    if arg.is_empty() {
+        return "''".to_string();
+    }
+    let is_safe = arg.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'.' | b'_' | b'/' | b':' | b'@' | b'=' | b'+' | b'-' | b','
+            )
+    });
+    if is_safe {
+        arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
+fn hydrate_attached_arguments(
+    models: &mut [ManagedModelInfo],
+    persisted: &[registry::PersistedModelSpec],
+) {
+    for model in models {
+        if !model.arguments.is_empty() {
+            continue;
+        }
+        if let Some(spec) = persisted
+            .iter()
+            .find(|spec| spec.served_model_name == model.served_model_name)
+        {
+            model.arguments = spec.arguments.clone();
+        }
+    }
+}
+
+/// Format one attached model as a ready-to-copy `genie attach ... --replace`
+/// command so users can tweak flags and re-apply them immediately.
+pub fn format_attach_replace_command(model: &ManagedModelInfo) -> String {
+    let mut parts = vec![
+        "genie".to_string(),
+        "attach".to_string(),
+        "--served-model-name".to_string(),
+        shell_quote_arg(&model.served_model_name),
+    ];
+    if !model.arguments.is_empty() {
+        for arg in &model.arguments {
+            if arg != "--replace" {
+                parts.push(shell_quote_arg(arg));
+            }
+        }
+    } else if let Some(repo) = model.source.strip_prefix("hf:") {
+        parts.push("--model-hf".to_string());
+        parts.push(shell_quote_arg(repo));
+    } else if !model.source.is_empty() {
+        parts.push("--model".to_string());
+        parts.push(shell_quote_arg(&model.source));
+    }
+    parts.push("--replace".to_string());
+    parts.join(" ")
+}
+
+/// Format copy-pasteable `genie attach ... --replace` commands for all (or one
+/// filtered) attached models.
+pub fn format_attached_args_report(
+    models: &[ManagedModelInfo],
+    filter: Option<&str>,
+) -> Result<String, String> {
+    if let Some(name) = filter {
+        let Some(model) = models.iter().find(|m| m.served_model_name == name) else {
+            return Err(format!("attached model '{name}' not found"));
+        };
+        return Ok(format_attach_replace_command(model));
+    }
+    if models.is_empty() {
+        return Ok("(no attached models — run `genie attach`)".to_string());
+    }
+    Ok(models
+        .iter()
+        .map(format_attach_replace_command)
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+fn collect_attached_models_for_args(
+    control_socket: Option<&Path>,
+) -> Result<Vec<ManagedModelInfo>, String> {
+    let (sock, _has_live, active_registry) = discover_active_control_socket(control_socket);
+    let reg_path = active_registry.unwrap_or_else(registry::default_registry_path);
+    if sock.exists() {
+        if let Ok(ctrl) = ControlClient::new(sock)
+            .with_timeout(Some(STATUS_PROBE_TIMEOUT))
+            .status()
+        {
+            let mut models = ctrl.models;
+            if models.iter().any(|m| m.arguments.is_empty()) {
+                if let Ok(persisted) = registry::load_persisted_registry(&reg_path) {
+                    hydrate_attached_arguments(&mut models, &persisted);
+                }
+            }
+            return Ok(models);
+        }
+    }
+    // When no daemon is reachable, fall back to the persisted attached-model
+    // registry so users can still inspect and reuse saved attach commands.
+    let persisted = registry::load_persisted_registry(&reg_path)?;
+    Ok(persisted
+        .into_iter()
+        .map(|spec| ManagedModelInfo {
+            served_model_name: spec.served_model_name,
+            source: String::new(),
+            kind: spec.kind,
+            state: "sleeping".to_string(),
+            active_requests: 0,
+            estimated_uma_bytes: 0,
+            context: None,
+            max_concurrency: 0,
+            idle_timeout_secs: None,
+            last_active_secs_ago: None,
+            last_error: None,
+            arguments: spec.arguments,
+        })
+        .collect())
+}
+
+/// Run `genie ps` once, print attach `--args` commands, or refresh continuously
+/// when `--watch` is set.
 pub fn run_status(options: &StatusOptions) -> Result<(), String> {
+    if options.show_args {
+        let models = collect_attached_models_for_args(options.control_socket.as_deref())?;
+        let rendered = format_attached_args_report(&models, options.model_filter.as_deref())?;
+        println!("{rendered}");
+        return Ok(());
+    }
     if !options.watch {
         let is_tty = std::io::stdout().is_terminal();
         let use_color = should_use_color(is_tty);
@@ -1900,10 +2101,106 @@ mod tests {
                 watch: true,
                 interval: Duration::from_millis(500),
                 control_socket: None,
+                show_args: false,
+                model_filter: None,
             }
         );
+        assert_eq!(
+            parse_status_args(&["--args".to_string()]).unwrap(),
+            StatusOptions {
+                watch: false,
+                interval: DEFAULT_WATCH_INTERVAL,
+                control_socket: None,
+                show_args: true,
+                model_filter: None,
+            }
+        );
+        assert_eq!(
+            parse_status_args(&["--args".to_string(), "qwen4".to_string()]).unwrap(),
+            StatusOptions {
+                watch: false,
+                interval: DEFAULT_WATCH_INTERVAL,
+                control_socket: None,
+                show_args: true,
+                model_filter: Some("qwen4".to_string()),
+            }
+        );
+        assert!(
+            parse_status_args(&["--args".to_string(), "--watch".to_string()])
+                .unwrap_err()
+                .contains("--args cannot be combined with --watch")
+        );
+        assert!(parse_status_args(&["qwen4".to_string()])
+            .unwrap_err()
+            .contains("pass --args"));
         assert!(parse_status_args(&["--interval".to_string(), "50ms".to_string()]).is_err());
         assert!(parse_status_args(&["--bogus".to_string()]).is_err());
+    }
+
+    #[test]
+    fn format_attach_replace_command_quotes_and_preserves_flags() {
+        let model = ManagedModelInfo {
+            served_model_name: "qwen4".to_string(),
+            source: "hf:gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic".to_string(),
+            kind: server::engine::ModelKind::Generation,
+            state: "loaded".to_string(),
+            active_requests: 0,
+            estimated_uma_bytes: 0,
+            context: Some(131072),
+            max_concurrency: 2,
+            idle_timeout_secs: Some(600),
+            last_active_secs_ago: None,
+            last_error: None,
+            arguments: vec![
+                "--model-hf".to_string(),
+                "gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic".to_string(),
+                "--kv-format".to_string(),
+                "int8".to_string(),
+                "--prefix-cache-salt".to_string(),
+                "my salt's value".to_string(),
+            ],
+        };
+        assert_eq!(
+            format_attach_replace_command(&model),
+            "genie attach --served-model-name qwen4 --model-hf gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic --kv-format int8 --prefix-cache-salt 'my salt'\\''s value' --replace"
+        );
+
+        let fallback = ManagedModelInfo {
+            arguments: vec![],
+            ..model.clone()
+        };
+        assert_eq!(
+            format_attach_replace_command(&fallback),
+            "genie attach --served-model-name qwen4 --model-hf gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic --replace"
+        );
+
+        assert_eq!(
+            format_attached_args_report(std::slice::from_ref(&model), Some("qwen4")).unwrap(),
+            format_attach_replace_command(&model)
+        );
+        assert!(
+            format_attached_args_report(std::slice::from_ref(&model), Some("missing")).is_err()
+        );
+        assert!(format_attached_args_report(&[], None)
+            .unwrap()
+            .contains("no attached models"));
+    }
+
+    #[test]
+    fn resolve_active_registry_isolates_launchd_from_foreground_fallback() {
+        let plist = Some(PathBuf::from("/tmp/launchd-reg.json"));
+        let fg = Some(PathBuf::from("/tmp/fg-reg.json"));
+
+        assert_eq!(
+            resolve_active_registry(true, plist.clone(), fg.clone()),
+            plist
+        );
+        assert_eq!(resolve_active_registry(true, None, fg.clone()), None);
+        assert_eq!(
+            resolve_active_registry(false, plist.clone(), fg.clone()),
+            fg
+        );
+        assert_eq!(resolve_active_registry(false, plist.clone(), None), plist);
     }
 
     #[test]
@@ -1962,6 +2259,7 @@ mod tests {
                 idle_timeout_secs: Some(600),
                 last_active_secs_ago: Some(12),
                 last_error: None,
+                arguments: vec![],
             }],
             total_rss_bytes: 512 * 1024 * 1024,
             total_cpu_percent: 45.0,
@@ -2074,6 +2372,7 @@ mod tests {
                 idle_timeout_secs: Some(600),
                 last_active_secs_ago: None,
                 last_error: None,
+                arguments: vec![],
             }],
             total_rss_bytes: 0,
             total_cpu_percent: 0.0,
