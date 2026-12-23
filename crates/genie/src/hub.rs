@@ -31,6 +31,9 @@ const TTY_PROGRESS_INTERVAL: Duration = Duration::from_millis(120);
 /// Minimum interval between non-TTY stderr progress log lines when bytes advance.
 const NON_TTY_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Interval at which an in-flight download re-checks its cancel flag.
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
 /// Heartbeat interval on non-TTY stderr while waiting for the next Xet chunk.
 const NON_TTY_STALL_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -119,6 +122,8 @@ pub enum HfDownloadError {
     EmptySubdir { spec: String, subdir: String },
     /// The resolved snapshot directory does not exist after download.
     MissingResolvedDir { spec: String, path: PathBuf },
+    /// The download was cancelled before it completed.
+    Cancelled { spec: String },
 }
 
 impl fmt::Display for HfDownloadError {
@@ -155,6 +160,9 @@ impl fmt::Display for HfDownloadError {
                     "resolved directory '{}' for Hugging Face repo '{spec}' does not exist",
                     path.display()
                 )
+            }
+            Self::Cancelled { spec } => {
+                write!(f, "download of Hugging Face repo '{spec}' was cancelled")
             }
         }
     }
@@ -845,11 +853,18 @@ impl ProgressHandler for HfProgressReporter {
     }
 }
 
+async fn wait_for_cancel(cancel: &AtomicBool) {
+    while !cancel.load(Ordering::SeqCst) {
+        tokio::time::sleep(CANCEL_POLL_INTERVAL).await;
+    }
+}
+
 /// Download (or reuse from the standard HF Hub cache) a repository or subdirectory
 /// using an existing [`HFClient`].
 pub async fn download_hf_repo_with_client(
     client: &HFClient,
     spec: &HfRepoSpec,
+    cancel: &AtomicBool,
 ) -> Result<PathBuf, HfDownloadError> {
     let label = spec.to_string();
     metal::log_info!(metal::log::LogDomain::Hub, "resolving {label}...");
@@ -861,18 +876,22 @@ pub async fn download_hf_repo_with_client(
         .map(|subdir| vec![subdir_allow_pattern(subdir)]);
     let offline = is_hf_offline();
 
-    let snapshot_root = repo
+    let download = repo
         .snapshot_download()
         .maybe_revision(spec.revision().map(str::to_string))
         .maybe_allow_patterns(allow_patterns)
         .local_files_only(offline)
         .progress(reporter.clone())
-        .send()
-        .await
-        .map_err(|err| HfDownloadError::DownloadFailed {
+        .send();
+    let snapshot_root = tokio::select! {
+        result = download => result.map_err(|err| HfDownloadError::DownloadFailed {
             spec: label.clone(),
             detail: err.to_string(),
-        })?;
+        })?,
+        () = wait_for_cancel(cancel) => {
+            return Err(HfDownloadError::Cancelled { spec: label });
+        }
+    };
 
     if reporter.matched_files() == Some(0) {
         return match spec.subdir() {
@@ -918,17 +937,18 @@ pub async fn download_hf_repo_with_client(
 pub async fn download_hf_specs_async(
     model_spec: Option<&HfRepoSpec>,
     drafter_spec: Option<&HfRepoSpec>,
+    cancel: &AtomicBool,
 ) -> Result<(Option<PathBuf>, Option<PathBuf>), HfDownloadError> {
     if model_spec.is_none() && drafter_spec.is_none() {
         return Ok((None, None));
     }
     let client = HFClient::new().map_err(|err| HfDownloadError::ClientInit(err.to_string()))?;
     let model_dir = match model_spec {
-        Some(spec) => Some(download_hf_repo_with_client(&client, spec).await?),
+        Some(spec) => Some(download_hf_repo_with_client(&client, spec, cancel).await?),
         None => None,
     };
     let drafter_dir = match drafter_spec {
-        Some(spec) => Some(download_hf_repo_with_client(&client, spec).await?),
+        Some(spec) => Some(download_hf_repo_with_client(&client, spec, cancel).await?),
         None => None,
     };
     Ok((model_dir, drafter_dir))
@@ -947,7 +967,12 @@ pub fn download_hf_specs_blocking(
         .enable_all()
         .build()
         .map_err(|err| HfDownloadError::RuntimeInit(err.to_string()))?;
-    runtime.block_on(download_hf_specs_async(model_spec, drafter_spec))
+    let never_cancelled = AtomicBool::new(false);
+    runtime.block_on(download_hf_specs_async(
+        model_spec,
+        drafter_spec,
+        &never_cancelled,
+    ))
 }
 
 /// One file entry inside a remote Hugging Face repository with its exact byte size.

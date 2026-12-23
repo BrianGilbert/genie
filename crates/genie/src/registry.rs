@@ -272,10 +272,14 @@ pub trait ModelLoader: Send + Sync {
 
     /// Ensure model weights are locally available (downloading HF repos if needed)
     /// and compute its physical UMA residency estimate prior to opening Metal.
+    ///
+    /// Implementations abort an in-flight download and return an error once
+    /// `cancel` is set.
     fn prepare(
         &self,
         served_model_name: &str,
         arguments: &[String],
+        cancel: &AtomicBool,
     ) -> Result<PreparedModel, String>;
 }
 
@@ -428,6 +432,8 @@ struct ManagedModelSlot {
     /// Set while `detach_model` or `attach_model(--replace)` is draining active
     /// leases prior to unloading so no new leases or wakes enter this slot.
     pending_removal: bool,
+    /// Set by removal to abort the in-flight `prepare()` download of this slot.
+    prepare_cancel: CancelToken,
     active_leases: Vec<ActiveLeaseMeta>,
     waiting: VecDeque<QueuedRequestEntry>,
     runtime: Option<ModelRuntime>,
@@ -471,6 +477,7 @@ impl ManagedModelSlot {
             phase: ResidencyPhase::Sleeping,
             generation,
             pending_removal: false,
+            prepare_cancel: CancelToken::default(),
             active_leases: Vec::with_capacity(max_concurrency),
             waiting: VecDeque::new(),
             runtime: None,
@@ -1053,6 +1060,7 @@ impl ModelManager {
                 };
                 if !slot.pending_removal {
                     slot.pending_removal = true;
+                    slot.prepare_cancel.store(true, Ordering::SeqCst);
                     slot.clear_admitted_flags();
                     guard.recompute_cold_waiting();
                     self.cv.notify_all();
@@ -2035,7 +2043,7 @@ impl ModelManager {
         // Step 2: Wait in our model's queue until either cohort-admitted or elected as
         // the wake leader for this sleeping model.
         loop {
-            let wake_job = {
+            let (wake_job, prepare_cancel) = {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.shutting_down {
                     return Err(ResolveModelError::ShuttingDown);
@@ -2123,10 +2131,12 @@ impl ModelManager {
                         .expect("validated slot exists");
                     slot.phase = ResidencyPhase::Preparing;
                     slot.last_error = None;
+                    slot.prepare_cancel = CancelToken::default();
                     let args = slot.spec.arguments.clone();
+                    let prepare_cancel = Arc::clone(&slot.prepare_cancel);
                     guard.recompute_cold_waiting();
                     self.cv.notify_all();
-                    args
+                    (args, prepare_cancel)
                 } else {
                     let (_guard, _) = self
                         .cv
@@ -2149,7 +2159,7 @@ impl ModelManager {
             );
 
             // Step 3: Prepare / download weights and estimate physical UMA footprint.
-            let prepared = match self.loader.prepare(model_id, &wake_job) {
+            let prepared = match self.loader.prepare(model_id, &wake_job, &prepare_cancel) {
                 Ok(p) => p,
                 Err(err) => {
                     self.mark_wake_failed(model_id, my_gen, &err);
@@ -2569,6 +2579,7 @@ mod tests {
             &self,
             served_model_name: &str,
             _arguments: &[String],
+            _cancel: &AtomicBool,
         ) -> Result<PreparedModel, String> {
             let bytes = self
                 .uma_by_name
@@ -3397,6 +3408,82 @@ mod tests {
         );
     }
 
+    struct DownloadingLoader {
+        inner: MockLoader,
+        prepares_started: Arc<AtomicUsize>,
+    }
+
+    impl ModelLoader for DownloadingLoader {
+        fn validate(
+            &self,
+            served_model_name: &str,
+            arguments: &[String],
+        ) -> Result<ValidatedModelSpec, String> {
+            self.inner.validate(served_model_name, arguments)
+        }
+
+        fn prepare(
+            &self,
+            _served_model_name: &str,
+            _arguments: &[String],
+            cancel: &AtomicBool,
+        ) -> Result<PreparedModel, String> {
+            self.prepares_started.fetch_add(1, Ordering::SeqCst);
+            while !cancel.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err("download cancelled".to_string())
+        }
+    }
+
+    #[test]
+    fn detach_cancels_in_flight_download_instead_of_waiting() {
+        let prepares_started = Arc::new(AtomicUsize::new(0));
+        let loader = Arc::new(DownloadingLoader {
+            inner: MockLoader::new(Duration::from_millis(10)),
+            prepares_started: Arc::clone(&prepares_started),
+        });
+        let mgr = ModelManager::new(
+            loader as Arc<dyn ModelLoader>,
+            ModelManagerConfig {
+                endpoint: "http://127.0.0.1:8000".to_string(),
+                registry_path: None,
+                uma_total_bytes: Some(64),
+                uma_budget_bytes: Some(48),
+                max_loaded_models: MaxLoadedModels::Fixed(1),
+                default_idle_timeout: Some(Duration::from_secs(60)),
+                max_epoch_duration: DEFAULT_MAX_EPOCH_WINDOW,
+                idle_switch_grace: Duration::ZERO,
+            },
+        )
+        .unwrap();
+        mgr.attach_model(AttachRequest {
+            served_model_name: "dl".to_string(),
+            arguments: vec!["--model".to_string(), "/tmp/dl".to_string()],
+            preload: false,
+            replace: false,
+        })
+        .unwrap();
+
+        let mgr_wake = Arc::clone(&mgr);
+        let wake_thread =
+            std::thread::spawn(move || mgr_wake.acquire_model("dl", est(128, 64), no_cancel()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while prepares_started.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "prepare never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let detach_started = Instant::now();
+        let detach_resp = mgr.detach_model("dl").expect("detach succeeds");
+        assert!(!detach_resp.was_loaded);
+        assert!(
+            detach_started.elapsed() < Duration::from_secs(2),
+            "detach must abort the download instead of waiting for it"
+        );
+        assert!(wake_thread.join().unwrap().is_err());
+    }
+
     #[test]
     fn free_capacity_election_does_not_deadlock_with_oversized_cold_model() {
         // Under Auto (48G budget): m_busy (30G) is loaded and active;
@@ -3850,6 +3937,7 @@ mod tests {
                 &self,
                 _served_model_name: &str,
                 _arguments: &[String],
+                _cancel: &AtomicBool,
             ) -> Result<PreparedModel, String> {
                 let max_images = self.max_images;
                 Ok(PreparedModel {
@@ -4259,6 +4347,7 @@ mod tests {
                 &self,
                 served_model_name: &str,
                 _arguments: &[String],
+                _cancel: &AtomicBool,
             ) -> Result<PreparedModel, String> {
                 let profile = if served_model_name == "clef2" {
                     &self.clef2
