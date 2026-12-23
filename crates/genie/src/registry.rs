@@ -259,7 +259,7 @@ pub struct LoadedModelHandle {
 
 /// Model validation, preparation/download, and Metal loading seam.
 ///
-/// Production code implements this using `hub::download_hf_specs_async` and
+/// Production code implements this using `hub::download_hf_specs_cancelable` and
 /// `adapter::ResidentEngine::open_with_options`; unit tests plug in a fast
 /// deterministic mock loader.
 pub trait ModelLoader: Send + Sync {
@@ -1892,6 +1892,7 @@ impl ModelManager {
             guard.draining_models.clear();
             let mut out = Vec::new();
             for (name, slot) in &mut guard.slots {
+                slot.prepare_cancel.store(true, Ordering::SeqCst);
                 slot.clear_admitted_flags();
                 let runtime = slot.runtime.take();
                 if let Some(f) = slot.shutdown.take() {
@@ -2162,9 +2163,21 @@ impl ModelManager {
             let prepared = match self.loader.prepare(model_id, &wake_job, &prepare_cancel) {
                 Ok(p) => p,
                 Err(err) => {
+                    let canceled = prepare_cancel.load(Ordering::SeqCst);
+                    let shutting_down = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .shutting_down;
                     self.mark_wake_failed(model_id, my_gen, &err);
                     phase_guard.disarm();
-                    return Err(ResolveModelError::Internal(err));
+                    return Err(if shutting_down {
+                        ResolveModelError::ShuttingDown
+                    } else if canceled {
+                        ResolveModelError::NotFound(model_id.to_string())
+                    } else {
+                        ResolveModelError::Internal(err)
+                    });
                 }
             };
 
@@ -3425,25 +3438,32 @@ mod tests {
 
         fn prepare(
             &self,
-            _served_model_name: &str,
-            _arguments: &[String],
+            served_model_name: &str,
+            arguments: &[String],
             cancel: &AtomicBool,
         ) -> Result<PreparedModel, String> {
-            self.prepares_started.fetch_add(1, Ordering::SeqCst);
+            if self.prepares_started.fetch_add(1, Ordering::SeqCst) > 0 {
+                return self.inner.prepare(served_model_name, arguments, cancel);
+            }
             let deadline = Instant::now() + Duration::from_secs(30);
             while !cancel.load(Ordering::SeqCst) {
                 if Instant::now() >= deadline {
-                    return Err("download was never cancelled".to_string());
+                    return Err("download was never canceled".to_string());
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
             self.cancel_observed.store(true, Ordering::SeqCst);
-            Err("download cancelled".to_string())
+            Err("download canceled".to_string())
         }
     }
 
-    #[test]
-    fn detach_cancels_in_flight_download_instead_of_waiting() {
+    struct DownloadHarness {
+        mgr: Arc<ModelManager>,
+        prepares_started: Arc<AtomicUsize>,
+        cancel_observed: Arc<AtomicBool>,
+    }
+
+    fn downloading_manager() -> DownloadHarness {
         let prepares_started = Arc::new(AtomicUsize::new(0));
         let cancel_observed = Arc::new(AtomicBool::new(false));
         let loader = Arc::new(DownloadingLoader {
@@ -3472,23 +3492,88 @@ mod tests {
             replace: false,
         })
         .unwrap();
+        DownloadHarness {
+            mgr,
+            prepares_started,
+            cancel_observed,
+        }
+    }
 
-        let mgr_wake = Arc::clone(&mgr);
+    fn wake_during_download(
+        harness: &DownloadHarness,
+    ) -> std::thread::JoinHandle<Result<ResolvedModel, ResolveModelError>> {
+        let mgr = Arc::clone(&harness.mgr);
         let wake_thread =
-            std::thread::spawn(move || mgr_wake.acquire_model("dl", est(128, 64), no_cancel()));
+            std::thread::spawn(move || mgr.acquire_model("dl", est(128, 64), no_cancel()));
         let deadline = Instant::now() + Duration::from_secs(5);
-        while prepares_started.load(Ordering::SeqCst) == 0 {
+        while harness.prepares_started.load(Ordering::SeqCst) == 0 {
             assert!(Instant::now() < deadline, "prepare never started");
             std::thread::sleep(Duration::from_millis(5));
         }
+        wake_thread
+    }
 
-        let detach_resp = mgr.detach_model("dl").expect("detach succeeds");
+    #[test]
+    fn detach_cancels_in_flight_download_instead_of_waiting() {
+        let harness = downloading_manager();
+        let wake_thread = wake_during_download(&harness);
+
+        let detach_resp = harness.mgr.detach_model("dl").expect("detach succeeds");
         assert!(!detach_resp.was_loaded);
         assert!(
-            cancel_observed.load(Ordering::SeqCst),
+            harness.cancel_observed.load(Ordering::SeqCst),
             "detach must cancel the download instead of waiting for it"
         );
-        assert!(wake_thread.join().unwrap().is_err());
+        assert!(matches!(
+            wake_thread.join().unwrap(),
+            Err(ResolveModelError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn attach_replace_cancels_in_flight_download_and_replacement_wakes() {
+        let harness = downloading_manager();
+        let wake_thread = wake_during_download(&harness);
+
+        harness
+            .mgr
+            .attach_model(AttachRequest {
+                served_model_name: "dl".to_string(),
+                arguments: vec!["--model".to_string(), "/tmp/dl2".to_string()],
+                preload: false,
+                replace: true,
+            })
+            .expect("replace succeeds");
+        assert!(
+            harness.cancel_observed.load(Ordering::SeqCst),
+            "replace must cancel the download instead of waiting for it"
+        );
+        assert!(matches!(
+            wake_thread.join().unwrap(),
+            Err(ResolveModelError::NotFound(_))
+        ));
+
+        let lease = harness
+            .mgr
+            .acquire_model("dl", est(128, 64), no_cancel())
+            .expect("replacement slot wakes cleanly");
+        drop(lease);
+    }
+
+    #[test]
+    fn shutdown_all_cancels_in_flight_download() {
+        let harness = downloading_manager();
+        let wake_thread = wake_during_download(&harness);
+
+        harness.mgr.shutdown_all();
+        assert!(matches!(
+            wake_thread.join().unwrap(),
+            Err(ResolveModelError::ShuttingDown)
+        ));
+        assert!(
+            harness.cancel_observed.load(Ordering::SeqCst),
+            "shutdown must cancel the download instead of waiting for it"
+        );
     }
 
     #[test]
