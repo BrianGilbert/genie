@@ -853,18 +853,11 @@ impl ProgressHandler for HfProgressReporter {
     }
 }
 
-async fn wait_for_cancel(cancel: &AtomicBool) {
-    while !cancel.load(Ordering::SeqCst) {
-        tokio::time::sleep(CANCEL_POLL_INTERVAL).await;
-    }
-}
-
 /// Download (or reuse from the standard HF Hub cache) a repository or subdirectory
 /// using an existing [`HFClient`].
 pub async fn download_hf_repo_with_client(
     client: &HFClient,
     spec: &HfRepoSpec,
-    cancel: &AtomicBool,
 ) -> Result<PathBuf, HfDownloadError> {
     let label = spec.to_string();
     metal::log_info!(metal::log::LogDomain::Hub, "resolving {label}...");
@@ -876,22 +869,18 @@ pub async fn download_hf_repo_with_client(
         .map(|subdir| vec![subdir_allow_pattern(subdir)]);
     let offline = is_hf_offline();
 
-    let download = repo
+    let snapshot_root = repo
         .snapshot_download()
         .maybe_revision(spec.revision().map(str::to_string))
         .maybe_allow_patterns(allow_patterns)
         .local_files_only(offline)
         .progress(reporter.clone())
-        .send();
-    let snapshot_root = tokio::select! {
-        result = download => result.map_err(|err| HfDownloadError::DownloadFailed {
+        .send()
+        .await
+        .map_err(|err| HfDownloadError::DownloadFailed {
             spec: label.clone(),
             detail: err.to_string(),
-        })?,
-        () = wait_for_cancel(cancel) => {
-            return Err(HfDownloadError::Cancelled { spec: label });
-        }
-    };
+        })?;
 
     if reporter.matched_files() == Some(0) {
         return match spec.subdir() {
@@ -937,21 +926,64 @@ pub async fn download_hf_repo_with_client(
 pub async fn download_hf_specs_async(
     model_spec: Option<&HfRepoSpec>,
     drafter_spec: Option<&HfRepoSpec>,
-    cancel: &AtomicBool,
 ) -> Result<(Option<PathBuf>, Option<PathBuf>), HfDownloadError> {
     if model_spec.is_none() && drafter_spec.is_none() {
         return Ok((None, None));
     }
     let client = HFClient::new().map_err(|err| HfDownloadError::ClientInit(err.to_string()))?;
     let model_dir = match model_spec {
-        Some(spec) => Some(download_hf_repo_with_client(&client, spec, cancel).await?),
+        Some(spec) => Some(download_hf_repo_with_client(&client, spec).await?),
         None => None,
     };
     let drafter_dir = match drafter_spec {
-        Some(spec) => Some(download_hf_repo_with_client(&client, spec, cancel).await?),
+        Some(spec) => Some(download_hf_repo_with_client(&client, spec).await?),
         None => None,
     };
     Ok((model_dir, drafter_dir))
+}
+
+/// Resolve an optional model spec and optional drafter spec on a dedicated tokio
+/// runtime that is shut down when `cancel` is set.
+///
+/// Dropping an `hf-hub` download future leaves its Xet transfer running in the
+/// background, so cancellation must tear down the runtime that owns it. The
+/// partial `*.incomplete` blobs stay in the cache.
+pub fn download_hf_specs_cancellable(
+    model_spec: Option<&HfRepoSpec>,
+    drafter_spec: Option<&HfRepoSpec>,
+    cancel: &AtomicBool,
+) -> Result<(Option<PathBuf>, Option<PathBuf>), HfDownloadError> {
+    let Some(label) = model_spec.or(drafter_spec).map(ToString::to_string) else {
+        return Ok((None, None));
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| HfDownloadError::RuntimeInit(err.to_string()))?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let model_spec = model_spec.cloned();
+    let drafter_spec = drafter_spec.cloned();
+    runtime.spawn(async move {
+        let result = download_hf_specs_async(model_spec.as_ref(), drafter_spec.as_ref()).await;
+        let _ = sender.send(result);
+    });
+    let outcome = loop {
+        if cancel.load(Ordering::SeqCst) {
+            break Err(HfDownloadError::Cancelled { spec: label });
+        }
+        match receiver.recv_timeout(CANCEL_POLL_INTERVAL) {
+            Ok(result) => break result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                break Err(HfDownloadError::DownloadFailed {
+                    spec: label,
+                    detail: "download task ended without a result".to_string(),
+                });
+            }
+        }
+    };
+    runtime.shutdown_background();
+    outcome
 }
 
 /// Resolve an optional model spec and optional drafter spec synchronously via a
@@ -967,12 +999,7 @@ pub fn download_hf_specs_blocking(
         .enable_all()
         .build()
         .map_err(|err| HfDownloadError::RuntimeInit(err.to_string()))?;
-    let never_cancelled = AtomicBool::new(false);
-    runtime.block_on(download_hf_specs_async(
-        model_spec,
-        drafter_spec,
-        &never_cancelled,
-    ))
+    runtime.block_on(download_hf_specs_async(model_spec, drafter_spec))
 }
 
 /// One file entry inside a remote Hugging Face repository with its exact byte size.
@@ -1405,6 +1432,19 @@ pub fn fetch_remote_repo_weight_bytes_blocking(spec: &HfRepoSpec) -> Result<u64,
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cancellable_download_returns_cancelled_when_flag_is_already_set() {
+        let spec = parse_hf_repo_spec("owner/repo").unwrap();
+        let cancel = AtomicBool::new(true);
+        let result = download_hf_specs_cancellable(Some(&spec), None, &cancel);
+        assert_eq!(
+            result,
+            Err(HfDownloadError::Cancelled {
+                spec: "owner/repo".to_string()
+            })
+        );
+    }
+
     use super::*;
 
     #[test]

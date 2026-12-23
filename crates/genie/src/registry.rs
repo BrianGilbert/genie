@@ -3411,6 +3411,7 @@ mod tests {
     struct DownloadingLoader {
         inner: MockLoader,
         prepares_started: Arc<AtomicUsize>,
+        cancel_observed: Arc<AtomicBool>,
     }
 
     impl ModelLoader for DownloadingLoader {
@@ -3429,9 +3430,14 @@ mod tests {
             cancel: &AtomicBool,
         ) -> Result<PreparedModel, String> {
             self.prepares_started.fetch_add(1, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(30);
             while !cancel.load(Ordering::SeqCst) {
+                if Instant::now() >= deadline {
+                    return Err("download was never cancelled".to_string());
+                }
                 std::thread::sleep(Duration::from_millis(5));
             }
+            self.cancel_observed.store(true, Ordering::SeqCst);
             Err("download cancelled".to_string())
         }
     }
@@ -3439,9 +3445,11 @@ mod tests {
     #[test]
     fn detach_cancels_in_flight_download_instead_of_waiting() {
         let prepares_started = Arc::new(AtomicUsize::new(0));
+        let cancel_observed = Arc::new(AtomicBool::new(false));
         let loader = Arc::new(DownloadingLoader {
             inner: MockLoader::new(Duration::from_millis(10)),
             prepares_started: Arc::clone(&prepares_started),
+            cancel_observed: Arc::clone(&cancel_observed),
         });
         let mgr = ModelManager::new(
             loader as Arc<dyn ModelLoader>,
@@ -3474,12 +3482,11 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        let detach_started = Instant::now();
         let detach_resp = mgr.detach_model("dl").expect("detach succeeds");
         assert!(!detach_resp.was_loaded);
         assert!(
-            detach_started.elapsed() < Duration::from_secs(2),
-            "detach must abort the download instead of waiting for it"
+            cancel_observed.load(Ordering::SeqCst),
+            "detach must cancel the download instead of waiting for it"
         );
         assert!(wake_thread.join().unwrap().is_err());
     }

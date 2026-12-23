@@ -6321,12 +6321,7 @@ impl registry::ModelLoader for RealModelLoader {
 
         let (downloaded_model, downloaded_drafter) =
             if model_to_fetch.is_some() || drafter_to_fetch.is_some() {
-                tokio::runtime::Handle::current()
-                    .block_on(hub::download_hf_specs_async(
-                        model_to_fetch,
-                        drafter_to_fetch,
-                        cancel,
-                    ))
+                hub::download_hf_specs_cancellable(model_to_fetch, drafter_to_fetch, cancel)
                     .map_err(|err| err.to_string())?
             } else {
                 (None, None)
