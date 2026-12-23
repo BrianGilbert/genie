@@ -201,10 +201,24 @@ pub fn parser_for_format(
     format: OutputFormat,
     starts_in_thinking: bool,
 ) -> Box<dyn NativeToolParser> {
+    parser_for_request(format, starts_in_thinking, true)
+}
+
+/// Select the streaming native output parser for one request.
+///
+/// For `QwenXml` and `Qwen4`, `<tool_call>` block parsing is enabled only when
+/// `parse_tools` is true so literal `<tool_call>` tags in prose never fail
+/// requests without offered tools. Other model formats keep their native
+/// delimiter parsers unchanged.
+pub fn parser_for_request(
+    format: OutputFormat,
+    starts_in_thinking: bool,
+    parse_tools: bool,
+) -> Box<dyn NativeToolParser> {
     match format {
-        OutputFormat::QwenXml | OutputFormat::Qwen4 => {
-            Box::new(qwen_xml::QwenXmlToolParser::new(starts_in_thinking))
-        }
+        OutputFormat::QwenXml | OutputFormat::Qwen4 => Box::new(
+            qwen_xml::QwenXmlToolParser::new(starts_in_thinking).with_tool_parsing(parse_tools),
+        ),
         OutputFormat::Hy4Opensource => Box::new(hy4_opensource::Hy4OpensourceToolParser::new(
             starts_in_thinking,
         )),
@@ -271,10 +285,12 @@ impl Assembler {
 
     /// Flush the tail and decide the finish reason.
     ///
-    /// A truncated call wins over everything: it must never masquerade as a
-    /// complete call, so the response reports `length`. A `required` or
-    /// named choice without a matching call fails the request instead of
-    /// returning plain content and claiming compliance.
+    /// A call truncated by the generation budget (`FinishReason::Length`) wins
+    /// over everything: it must never masquerade as a complete call, so the
+    /// response reports `length`. When the engine stopped naturally at EOS
+    /// (`FinishReason::Stop`) with an unclosed tool-call marker, never fabricate
+    /// `length`: return `tool_calls` if earlier calls completed, enforce
+    /// `required`/named choices honestly, or report `stop` otherwise.
     pub fn finish(
         &mut self,
         engine_reason: FinishReason,
@@ -293,7 +309,7 @@ impl Assembler {
                 _ => {}
             }
         }
-        let stop = if truncated {
+        let stop = if truncated && engine_reason == FinishReason::Length {
             CompletionStop::Length
         } else if self.call_count > 0 {
             CompletionStop::ToolCalls
@@ -341,22 +357,94 @@ impl Assembler {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StringSchemaMode {
+    /// Only `"string"` is permitted (`"type": "string"` or `"type": ["string"]`).
+    StringOnly,
+    /// Only `"string"` and `"null"` are permitted (array `type` or `anyOf`/`oneOf`).
+    NullableString,
+    /// Non-string, mixed union, or undeclared schema.
+    Other,
+}
+
+fn classify_string_schema(property: &Value) -> StringSchemaMode {
+    if let Some(kind) = property.get("type") {
+        if let Some(s) = kind.as_str() {
+            return if s == "string" {
+                if property.get("nullable").and_then(Value::as_bool) == Some(true) {
+                    StringSchemaMode::NullableString
+                } else {
+                    StringSchemaMode::StringOnly
+                }
+            } else {
+                StringSchemaMode::Other
+            };
+        }
+        if let Some(types) = kind.as_array() {
+            return classify_type_names(types.iter().filter_map(Value::as_str), types.len());
+        }
+    }
+    for union_key in ["anyOf", "oneOf"] {
+        if let Some(variants) = property.get(union_key).and_then(Value::as_array) {
+            let names = variants
+                .iter()
+                .filter_map(|variant| variant.get("type").and_then(Value::as_str));
+            let mode = classify_type_names(names, variants.len());
+            if mode != StringSchemaMode::Other {
+                return mode;
+            }
+        }
+    }
+    StringSchemaMode::Other
+}
+
+fn classify_type_names<'a>(names: impl Iterator<Item = &'a str>, total: usize) -> StringSchemaMode {
+    let mut saw_string = false;
+    let mut saw_null = false;
+    let mut count = 0usize;
+    for name in names {
+        count += 1;
+        match name {
+            "string" => saw_string = true,
+            "null" => saw_null = true,
+            _ => return StringSchemaMode::Other,
+        }
+    }
+    if count != total || !saw_string {
+        return StringSchemaMode::Other;
+    }
+    if saw_null {
+        StringSchemaMode::NullableString
+    } else {
+        StringSchemaMode::StringOnly
+    }
+}
+
 /// Decode a raw parameter value by its JSON Schema type.
 ///
-/// A parameter declared `string` stays a string, so the model writing
-/// `123` for a string parameter keeps the text `123`. Every other declared
-/// type is parsed as JSON; when that fails the raw text is kept rather
-/// than dropping the parameter, and an undeclared type gets the same
-/// best-effort parse.
+/// A parameter declared `string` (including `["string"]`) stays a string, so
+/// the model writing `123` for a string parameter keeps the text `123`. A
+/// nullable string (`["string", "null"]`, or `anyOf`/`oneOf` over `string`
+/// and `null`) decodes `"null"` as JSON `null` and keeps every other value as
+/// a string. Every other declared type is parsed as JSON; when that fails the
+/// raw text is kept rather than dropping the parameter, and an undeclared type
+/// gets the same best-effort parse.
 fn typed_value(parameter: &str, raw: String, schema: Option<&Value>) -> Value {
-    let declared = schema
+    let mode = schema
         .and_then(|schema| schema.get("properties"))
         .and_then(|properties| properties.get(parameter))
-        .and_then(|property| property.get("type"))
-        .and_then(|kind| kind.as_str());
-    match declared {
-        Some("string") => Value::String(raw),
-        _ => serde_json::from_str(&raw).unwrap_or(Value::String(raw)),
+        .map(classify_string_schema)
+        .unwrap_or(StringSchemaMode::Other);
+    match mode {
+        StringSchemaMode::StringOnly => Value::String(raw),
+        StringSchemaMode::NullableString => {
+            if raw == "null" {
+                Value::Null
+            } else {
+                Value::String(raw)
+            }
+        }
+        StringSchemaMode::Other => serde_json::from_str(&raw).unwrap_or(Value::String(raw)),
     }
 }
 
@@ -458,6 +546,48 @@ mod tests {
         );
         let (_, stop) = assembler.finish(FinishReason::Stop).unwrap();
         assert_eq!(stop, CompletionStop::Stop);
+    }
+
+    #[test]
+    fn unclosed_tool_call_at_eos_never_fabricates_length() {
+        let offered = vec![ToolSpec {
+            name: "weather".to_string(),
+            description: None,
+            parameters: None,
+        }];
+        let whole = block("weather", &[]);
+        let unclosed = &whole[..whole.len() - 6];
+
+        // 1. Auto choice + unclosed block + EOS -> Stop (never Length).
+        let mut auto_asm = Assembler::new(
+            offered.clone(),
+            ResolvedToolChoice::Auto,
+            parser_for_current_model(false),
+        );
+        auto_asm.on_text(unclosed).unwrap();
+        let (_, stop) = auto_asm.finish(FinishReason::Stop).unwrap();
+        assert_eq!(stop, CompletionStop::Stop);
+
+        // 2. Prior complete call + trailing unclosed block + EOS -> ToolCalls.
+        let mut partial_asm = Assembler::new(
+            offered.clone(),
+            ResolvedToolChoice::Auto,
+            parser_for_current_model(false),
+        );
+        let events = partial_asm.on_text(&format!("{whole}{unclosed}")).unwrap();
+        assert_eq!(events.len(), 1);
+        let (_, stop) = partial_asm.finish(FinishReason::Stop).unwrap();
+        assert_eq!(stop, CompletionStop::ToolCalls);
+
+        // 3. Required choice + unclosed block + EOS -> Unsatisfied (no valid call).
+        let mut req_asm = Assembler::new(
+            offered,
+            ResolvedToolChoice::Required,
+            parser_for_current_model(false),
+        );
+        req_asm.on_text(unclosed).unwrap();
+        let err = req_asm.finish(FinishReason::Stop).unwrap_err();
+        assert!(matches!(err, ToolError::Unsatisfied { .. }));
     }
 
     #[test]
@@ -647,5 +777,73 @@ mod tests {
         assert_eq!(off_stop, CompletionStop::ToolCalls);
         assert_eq!(off_calls.len(), 1);
         assert_eq!(off_calls[0]["function"]["name"], "get_weather");
+    }
+
+    #[test]
+    fn nullable_and_union_string_schemas_preserve_string_values() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "nullable_arr": {"type": ["string", "null"]},
+                "only_str_arr": {"type": ["string"]},
+                "any_of_str": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                "one_of_str": {"oneOf": [{"type": "null"}, {"type": "string"}]},
+                "nullable_int": {"type": ["integer", "null"]},
+                "mixed_union": {"type": ["string", "integer"]},
+                "openapi3_nullable": {"type": "string", "nullable": true},
+            }
+        });
+        assert_eq!(
+            typed_value("openapi3_nullable", "123".to_string(), Some(&schema)),
+            json!("123")
+        );
+        assert_eq!(
+            typed_value("openapi3_nullable", "null".to_string(), Some(&schema)),
+            Value::Null
+        );
+        assert_eq!(
+            typed_value("nullable_arr", "123".to_string(), Some(&schema)),
+            json!("123")
+        );
+        assert_eq!(
+            typed_value("nullable_arr", "true".to_string(), Some(&schema)),
+            json!("true")
+        );
+        assert_eq!(
+            typed_value("nullable_arr", "null".to_string(), Some(&schema)),
+            Value::Null
+        );
+        assert_eq!(
+            typed_value("only_str_arr", "null".to_string(), Some(&schema)),
+            json!("null")
+        );
+        assert_eq!(
+            typed_value("any_of_str", "42".to_string(), Some(&schema)),
+            json!("42")
+        );
+        assert_eq!(
+            typed_value("any_of_str", "null".to_string(), Some(&schema)),
+            Value::Null
+        );
+        assert_eq!(
+            typed_value("one_of_str", "false".to_string(), Some(&schema)),
+            json!("false")
+        );
+        assert_eq!(
+            typed_value("one_of_str", "null".to_string(), Some(&schema)),
+            Value::Null
+        );
+        assert_eq!(
+            typed_value("nullable_int", "42".to_string(), Some(&schema)),
+            json!(42)
+        );
+        assert_eq!(
+            typed_value("nullable_int", "null".to_string(), Some(&schema)),
+            Value::Null
+        );
+        assert_eq!(
+            typed_value("mixed_union", "42".to_string(), Some(&schema)),
+            json!(42)
+        );
     }
 }
